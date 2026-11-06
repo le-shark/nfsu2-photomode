@@ -15,6 +15,7 @@
 #include "accum.h"
 #include "capture.h"
 #include "composite.h"
+#include "crowd.h"
 #include "composite_math.h"
 #include "focusprobe.h"
 #include "follow.h"
@@ -1164,6 +1165,7 @@ void Exit(const char* why, bool byPlayer = false) {
   if (g->target && composite::IsSpawned(g->target)) g->target = nullptr;
   if (g->rangeCar && composite::IsSpawned(g->rangeCar)) g->rangeCar = nullptr;
   composite::RemoveSpawned();  // drawn only while open; never left to outlive the race
+  crowd::Clear();              // before the world runs again (an NIS must never load while ours is resident)
   mute::Set(false);
   SetFePadInput(true);
   Var<int>(addr::RainEnable) = g->saved.rainEnable;
@@ -1534,6 +1536,28 @@ void HandleCompositeKeys() {
       composite::CycleModel(dir);
       g->spawnModel = sc->spawn ? g->spawnModel + dir : g->spawnModel;
       changed = true;
+    }
+  }
+  if (in.KeyPressed('G')) {  // crowd spike: a spectator where the camera aims (Shift: remove the last one)
+    if (in.KeyDown(VK_SHIFT)) {
+      crowd::RemoveLast();
+      char b[48];
+      std::snprintf(b, sizeof b, "%d people", crowd::Count());
+      Toast(b);
+    } else if (Vec3 at; !AimGround(&at)) {
+      Toast("Aim at the ground to place a person");
+    } else {
+      // Facing the camera: yaw from the person towards the eye [INF: which local axis is the character's front is not
+      // known yet; the user's shot tells].
+      const CamPose cam = RigPose();
+      const float yaw = std::atan2(-cam.fwd.y, -cam.fwd.x) * kRadToDeg;
+      std::string why;
+      if (!crowd::Add(at, yaw, &why)) Toast(("No person: " + why).c_str());
+      else {
+        char b[48];
+        std::snprintf(b, sizeof b, "%d people", crowd::Count());
+        Toast(b);
+      }
     }
   }
   if (in.KeyPressed('N')) {
@@ -2160,6 +2184,7 @@ bool Install() {
   // Composite mode (feasibility): spawned cars are drawn in the car pass; room for them in the car memory.
   composite::RaiseCarMemory();
   composite::InstallDraw();
+  crowd::Install();  // crowd spike: the people's shadows
   // Optional: without it photo mode still opens with its key.
   if (g->cfg.pauseMenuEntry && !pause::Install()) U2LOG("pause menu: no Photo Mode icon (see above)");
   if (!ok) {
