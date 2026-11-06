@@ -375,6 +375,14 @@ void CycleTarget(int dir) {
 CarPose PoseOf(uint8_t* car, const Vec3& fallback) {
   CarPose c{fallback, {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
   if (car && !InGarage() && composite::PoseAt(car, g->compositeT, &c)) return c;  // staged: where it is drawn
+  // Only a car of the World is read as a Car below (a spawned composite car is a menu car, and one that was just
+  // replaced is freed: [game] 2026-11-06 crash reading its Car+0x554 after M).
+  if (car && !InGarage()) {
+    uint8_t* cars[kMaxCars];
+    bool inWorld = false;
+    for (int i = 0, n = ActiveCars(cars, kMaxCars); i < n; ++i) inWorld |= cars[i] == car;
+    if (!inWorld) return c;
+  }
   if (car) {
     Vec3 axes[3];
     SubjectAxes(car, axes);
@@ -1154,6 +1162,7 @@ void Exit(const char* why, bool byPlayer = false) {
   g->wheels.clear();
   composite::SetDrawState(false, 0);
   if (g->target && composite::IsSpawned(g->target)) g->target = nullptr;
+  if (g->rangeCar && composite::IsSpawned(g->rangeCar)) g->rangeCar = nullptr;
   composite::RemoveSpawned();  // drawn only while open; never left to outlive the race
   mute::Set(false);
   SetFePadInput(true);
@@ -1445,7 +1454,7 @@ void Look(RigInput* ri, float stickX, float stickY) {
 
 // Free mode keeps its range around rangeCar once the target changed (CycleTarget); else around the target.
 void UpdateRig(const RigInput& ri, float dt) {
-  const Vec3 range = g->rig.mode == RigMode::Free && g->rangeCar ? SubjectPos(g->rangeCar) : g->anchor;
+  const Vec3 range = g->rig.mode == RigMode::Free && g->rangeCar ? PoseOf(g->rangeCar, g->anchor).pos : g->anchor;
   g->rig.Update(ri, dt, range);
 }
 
@@ -1519,6 +1528,9 @@ void HandleCompositeKeys() {
   if (in.KeyPressed('M') && g->cfg.driveKey != 'M') {  // the selected spawned car's model: next (Shift: previous)
     if (composite::Car* sc = composite::SelectedCar(); sc && sc->kind == composite::Kind::Spawned) {
       const int dir = in.KeyDown(VK_SHIFT) ? -1 : 1;
+      // Its menu car is freed and a new one made: nothing may keep the old pointer.
+      if (sc->car && g->target == sc->car) g->target = nullptr;
+      if (sc->car && g->rangeCar == sc->car) g->rangeCar = nullptr;
       composite::CycleModel(dir);
       g->spawnModel = sc->spawn ? g->spawnModel + dir : g->spawnModel;
       changed = true;
@@ -1547,6 +1559,7 @@ void HandleCompositeKeys() {
   }
   if (c && in.KeyPressed(VK_DELETE)) {
     if (g->target == c->car) g->target = nullptr;
+    if (g->rangeCar == c->car) g->rangeCar = nullptr;
     composite::RemoveSelected();
     c = composite::SelectedCar();
     changed = true;
