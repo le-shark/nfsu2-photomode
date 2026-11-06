@@ -164,15 +164,39 @@ int g_maxLoadBytes = 0;
 // 0x57F0AC..0x57F182]. So a part no race car uses is gone by the time our car is built ([game] 2026-11-06: a My Cars
 // Eclipse drew without tyres and rims). We do the same: load and merge before the car is built, keep and unload when
 // the last spawned car is gone. 0x48D3C0 thiscall(0x82DBC8; name) is non-zero while that file is still pending (the
-// merge itself waits on it, 0x48DC6A..0x48DC8A) [checked]. A rim part's brand: 0x610000 thiscall(part) -> char*
-// ([0x8A1CB0] + u16 part+8 * 4), as the race's own brand walk (0x57F126) [checked]; front / rear rims are part slots
-// 29 / 30 (Unlimiter CarSlotID.h).
+// merge itself waits on it, 0x48DC6A..0x48DC8A) [checked]. Front / rear rims are part slots 29 / 30 (Unlimiter
+// CarSlotID.h). A rim's brand pack: the race walks the brand parts 0x61B670 thiscall(0x8A2B68; 0xA6E1B733, 0x43, 0,
+// prev, -1) ret 0x14 and names each file after the brand part's name 0x610000 (CarPart_GetName, Unlimiter
+// InGameFunctions.h) (0x57F103..0x57F1BF) [checked]. 0x610000 on the rim part itself gives the rim's own name ("LM",
+// "RACING VER. 2"), not the brand ([game] 2026-11-06 log: GEOMETRY_LM.BIN not found). The rim's brand is its
+// attribute BRAND_NAME, a string hash: 0x61B500 thiscall(part; bStringHash("BRAND_NAME"), 0) ret 8, as Unlimiter
+// ChooseRimBrand.h reads it; we match it against bStringHash 0x43DB50 of each brand part's name. 0 = stock rim (in the
+// car's own geometry).
 auto LoadResourceFile = Fn<void(__cdecl*)(const char*, int, int, int)>(0x4941C0);
 auto UnloadResourceFile = Fn<void(__cdecl*)(const char*, int, int)>(0x4941F0);
 auto KeepUsedChunks = Fn<void(__cdecl*)(const char*)>(0x48DAE0);
 auto MergeChunks = Fn<void(__cdecl*)(const char*)>(0x48DC60);
 auto FilePending = Fn<int(__fastcall*)(void*, void*, const char*)>(0x48D3C0);
-auto PartBrand = Fn<const char*(__fastcall*)(void*, void*)>(0x610000);
+auto PartName = Fn<const char*(__fastcall*)(void*, void*)>(0x610000);
+auto PartAttrU = Fn<uint32_t(__fastcall*)(void*, void*, uint32_t, uint32_t)>(0x61B500);
+auto NextPart = Fn<uint8_t*(__fastcall*)(void*, void*, uint32_t, int, int, uint8_t*, int)>(0x61B670);
+auto StringHash = Fn<uint32_t(__cdecl*)(const char*)>(0x43DB50);
+void* const kPartDb = reinterpret_cast<void*>(0x8A2B68);
+constexpr uint32_t kBrandCarType = 0xA6E1B733;
+constexpr int kBrandSlot = 0x43;
+
+// The brand part's name of a rim part (nullptr for a stock rim or an unknown brand).
+const char* RimBrand(uint8_t* rim) {
+  const uint32_t want = PartAttrU(rim, nullptr, StringHash("BRAND_NAME"), 0);
+  if (!want) return nullptr;
+  for (uint8_t* b = NextPart(kPartDb, nullptr, kBrandCarType, kBrandSlot, 0, nullptr, -1); b;
+       b = NextPart(kPartDb, nullptr, kBrandCarType, kBrandSlot, 0, b, -1)) {
+    const char* n = PartName(b, nullptr);
+    if (n && StringHash(n) == want) return n;
+  }
+  U2LOG("composite: rim %s brand hash %08X matches no brand part", PartName(rim, nullptr), want);
+  return nullptr;
+}
 void* const kResourceFiles = reinterpret_cast<void*>(0x82DBC8);
 constexpr uintptr_t kSharedPacks = 0x86658C;
 constexpr int kSharedPackCount = 11;
@@ -202,7 +226,8 @@ void RequestPacksFor(uint8_t* ride) {
   for (int slot : {kSlotFrontWheel, kSlotRearWheel}) {
     uint8_t* part = At<uint8_t*>(ride, 0x590 + 4 * slot);
     if (!part) continue;
-    const char* brand = PartBrand(part, nullptr);
+    const char* brand = RimBrand(part);
+    U2LOG("composite: rim slot %d %s, brand %s", slot, PartName(part, nullptr), brand ? brand : "(stock)");
     if (!brand || !brand[0] || std::strlen(brand) >= 0x1E3) continue;
     char name[0x200];
     std::snprintf(name, sizeof name, "CARS\\WHEELS\\GEOMETRY_%s.BIN", brand);
@@ -525,8 +550,10 @@ void FinishLoad(Car& c) {
   sp.lightsLinked = true;
   {
     auto cri = At<uint8_t*>(sp.fe, kFeCri);
-    U2LOG("composite: %s wheel models front %p rear %p (0 = not drawn)", c.name.c_str(), At<void*>(cri, 0x1B48),
-          At<void*>(cri, 0x1B68));
+    // Render's wheel gates (research composite-wheels section 1): ride+0x855 visible byte, the models, their scale.
+    U2LOG("composite: %s wheel models front %p rear %p (0 = not drawn), visible %d, scale %.3f %.3f", c.name.c_str(),
+          At<void*>(cri, 0x1B48), At<void*>(cri, 0x1B68), At<uint8_t>(At<uint8_t*>(cri, 4), 0x855),
+          At<float>(cri, 0x430), At<float>(cri, 0x434));
   }
   sp.state = SpawnState::Ready;
   c.car = sp.fe;
