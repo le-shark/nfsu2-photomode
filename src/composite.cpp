@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <intrin.h>
 #include <new>
 #include <vector>
 
@@ -156,27 +157,25 @@ int g_maxLoadBytes = 0;
 
 // ---- the part packs a car's aftermarket parts come from (research docs/research/2026-11-06-composite-wheels.md) -------
 // A CarRenderInfo resolves each part's model by name hash when it is built and keeps 0 when the solid is not in memory
-// (0x634A8A..0x634ABD); it loads nothing. Rims of a brand are in CARS\WHEELS\GEOMETRY_<brand>.BIN (format 0x7A0AAC),
-// spoilers, mirrors, roof scoops, exhausts, brakes and audio parts in the 11 shared packs named by the table 0x86658C
-// (filled at boot from 0x7FA978..0x7FA9A0, 0x77D850..0x77D8C6). The race loads them all at load state 4 and merges
-// them (0x57F030 mode 1: LoadResourceFile 0x4941C0(name, 0, 0, 0); 0x57F5F3: 0x48DC60(name)), then at state 5 keeps
-// only the chunks its cars use (mode 3: 0x48DAE0(name)) and unloads the rest (mode 2: 0x4941F0(name, 0, 0)) [checked
-// 0x57F0AC..0x57F182]. So a part no race car uses is gone by the time our car is built ([game] 2026-11-06: a My Cars
-// Eclipse drew without tyres and rims). We do the same: load and merge before the car is built, keep and unload when
-// the last spawned car is gone. 0x48D3C0 thiscall(0x82DBC8; name) is non-zero while that file is still pending (the
-// merge itself waits on it, 0x48DC6A..0x48DC8A) [checked]. Front / rear rims are part slots 29 / 30 (Unlimiter
-// CarSlotID.h). A rim's brand pack: the race walks the brand parts 0x61B670 thiscall(0x8A2B68; 0xA6E1B733, 0x43, 0,
-// prev, -1) ret 0x14 and names each file after the brand part's name 0x610000 (CarPart_GetName, Unlimiter
-// InGameFunctions.h) (0x57F103..0x57F1BF) [checked]. 0x610000 on the rim part itself gives the rim's own name ("LM",
-// "RACING VER. 2"), not the brand ([game] 2026-11-06 log: GEOMETRY_LM.BIN not found). The rim's brand is its
-// attribute BRAND_NAME, a string hash: 0x61B500 thiscall(part; bStringHash("BRAND_NAME"), 0) ret 8, as Unlimiter
-// ChooseRimBrand.h reads it; we match it against bStringHash 0x43DB50 of each brand part's name. 0 = stock rim (in the
-// car's own geometry).
-auto LoadResourceFile = Fn<void(__cdecl*)(const char*, int, int, int)>(0x4941C0);
-auto UnloadResourceFile = Fn<void(__cdecl*)(const char*, int, int)>(0x4941F0);
-auto KeepUsedChunks = Fn<void(__cdecl*)(const char*)>(0x48DAE0);
-auto MergeChunks = Fn<void(__cdecl*)(const char*)>(0x48DC60);
-auto FilePending = Fn<int(__fastcall*)(void*, void*, const char*)>(0x48D3C0);
+// (0x634A8A..0x634ABD); it loads nothing. Rims of a brand are in CARS\WHEELS\GEOMETRY_<brand>.BIN (format 0x7A0AAC);
+// spoilers, mirrors, roof scoops, exhausts, brakes and audio parts are in the 11 shared packs named by the table
+// 0x86658C (filled at boot from 0x7FA978..0x7FA9A0). Every load (FE 0x57FDD7, race state 4 0x57F5E2) loads them all,
+// mode 1 of 0x57F030: LoadResourceFile 0x4941C0, refcounted. Race load state 5 (0x57F71D..0x57F844) then, per pack,
+// keeps only the chunks its built cars use (0x48DAE0 at 0x57F733 / 0x57F78F) and unloads the file (0x4941F0 at
+// 0x57F7BF / 0x57F822) [checked]. So a part no race car uses is gone by the time our car is built ([game] 2026-11-06:
+// a My Cars Eclipse drew without tyres and rims).
+//
+// Loading a pack again mid-race crashed ([game] 2026-11-06: GEOMETRY_VOLK.BIN, which a race car used; a draw read a
+// freed texture at 0x5CEB38). The game never loads these while a race draws, so we never do either. At state 5 we
+// skip the keep and the unload for the packs the player's cars need (the 11 shared ones and each profile car's rim
+// brand), so they stay loaded exactly as in the FE and a spawned car finds every part. Our extra reference is dropped
+// right after the next load's own mode-1 pass (FE or race state 4), which has taken its own reference first, so the
+// refcount ends as the game would have it.
+// A rim's brand: its BRAND_NAME attribute, 0x61B500 thiscall(part; bStringHash("BRAND_NAME"), 0) ret 8 (Unlimiter
+// ChooseRimBrand.h), equals bStringHash 0x43DB50 of a brand part's name. The race walks the brand parts with 0x61B670
+// thiscall(0x8A2B68; 0xA6E1B733, 0x43, 0, prev, -1) ret 0x14 and names each file after 0x610000 (CarPart_GetName) of
+// the brand part [checked 0x57F103..0x57F1BF]. 0 = stock rim (in the car's own geometry). Front / rear rims are part
+// slots 29 / 30 (Unlimiter CarSlotID.h).
 auto PartName = Fn<const char*(__fastcall*)(void*, void*)>(0x610000);
 auto PartAttrU = Fn<uint32_t(__fastcall*)(void*, void*, uint32_t, uint32_t)>(0x61B500);
 auto NextPart = Fn<uint8_t*(__fastcall*)(void*, void*, uint32_t, int, int, uint8_t*, int)>(0x61B670);
@@ -184,6 +183,12 @@ auto StringHash = Fn<uint32_t(__cdecl*)(const char*)>(0x43DB50);
 void* const kPartDb = reinterpret_cast<void*>(0x8A2B68);
 constexpr uint32_t kBrandCarType = 0xA6E1B733;
 constexpr int kBrandSlot = 0x43;
+constexpr uintptr_t kSharedPacks = 0x86658C, kBrandPackFormat = 0x7A0AAC;
+constexpr int kSharedPackCount = 11;
+constexpr int kSlotFrontWheel = 29, kSlotRearWheel = 30;
+// State 5's call sites, as return addresses: keep 0x57F733 / 0x57F78F, unload 0x57F7BF / 0x57F822 [checked].
+constexpr uintptr_t kKeepRet1 = 0x57F738, kKeepRet2 = 0x57F794, kUnloadRet1 = 0x57F7C4, kUnloadRet2 = 0x57F827;
+constexpr uintptr_t kKeepChunks = 0x48DAE0, kUnloadFile = 0x4941F0, kPackWalk = 0x57F030;
 
 // The brand part's name of a rim part (nullptr for a stock rim or an unknown brand).
 const char* RimBrand(uint8_t* rim) {
@@ -194,72 +199,93 @@ const char* RimBrand(uint8_t* rim) {
     const char* n = PartName(b, nullptr);
     if (n && StringHash(n) == want) return n;
   }
-  U2LOG("composite: rim %s brand hash %08X matches no brand part", PartName(rim, nullptr), want);
   return nullptr;
 }
-void* const kResourceFiles = reinterpret_cast<void*>(0x82DBC8);
-constexpr uintptr_t kSharedPacks = 0x86658C;
-constexpr int kSharedPackCount = 11;
-constexpr int kSlotFrontWheel = 29, kSlotRearWheel = 30;
 
-struct Pack {
-  std::string name;
-  bool merged = false;
-};
-std::vector<Pack> g_packs;  // loaded by us, held while any spawned car exists
+std::vector<std::string> g_wanted;  // this race's packs to hold, chosen at its state 5
+std::vector<std::string> g_held;    // packs whose state-5 unload we skipped (one extra reference each)
+bool g_chooseWanted = true;
 
-void RequestPack(const std::string& name) {
-  for (const Pack& p : g_packs)
-    if (p.name == name) return;
-  if (GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    U2LOG("composite: part pack %s not found; skipped", name.c_str());
+bool Wanted(const char* name) {
+  for (const std::string& w : g_wanted)
+    if (_stricmp(w.c_str(), name) == 0) return true;
+  return false;
+}
+
+void ChooseWanted() {
+  g_wanted.clear();
+  for (int i = 0; i < kSharedPackCount; ++i)
+    if (const char* n = Var<const char*>(kSharedPacks + 4 * i)) g_wanted.emplace_back(n);
+  uint8_t* ride = static_cast<uint8_t*>(_aligned_malloc(kRideSize, 16));
+  if (!ride) return;
+  for (const Model& m : ListModels()) {
+    std::memset(ride, 0, kRideSize);
+    RideInfo_ctor(ride, nullptr);
+    (*reinterpret_cast<BuildRideFn*>(*reinterpret_cast<uint8_t**>(m.rec) + 0xC))(m.rec, nullptr, 0, ride, 0);
+    for (int slot : {kSlotFrontWheel, kSlotRearWheel}) {
+      uint8_t* part = At<uint8_t*>(ride, 0x590 + 4 * slot);
+      const char* brand = part ? RimBrand(part) : nullptr;
+      if (!brand || std::strlen(brand) >= 0x1E3) continue;
+      char name[0x200];
+      std::snprintf(name, sizeof name, reinterpret_cast<const char*>(kBrandPackFormat), brand);
+      if (!Wanted(name)) {
+        g_wanted.emplace_back(name);
+        U2LOG("composite: keeping %s loaded for %s", name, m.name.c_str());
+      }
+    }
+  }
+  _aligned_free(ride);
+}
+
+using KeepFn = void(__cdecl*)(const char*);
+using UnloadFn = void(__cdecl*)(const char*, int, int);
+using PackWalkFn = void(__cdecl*)(int);
+KeepFn oKeep;
+UnloadFn oUnload;
+PackWalkFn oPackWalk;
+
+void __cdecl KeepDetour(const char* name) {
+  const auto ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+  if (name && (ret == kKeepRet1 || ret == kKeepRet2)) {
+    if (g_chooseWanted) {
+      g_chooseWanted = false;
+      ChooseWanted();
+    }
+    if (Wanted(name)) return;  // stays whole: none of its chunks moves to the kept table
+  }
+  oKeep(name);
+}
+
+void __cdecl UnloadDetour(const char* name, int a, int b) {
+  const auto ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+  if (name && (ret == kUnloadRet1 || ret == kUnloadRet2) && Wanted(name)) {
+    g_held.emplace_back(name);
     return;
   }
-  g_packs.push_back({name});
-  LoadResourceFile(g_packs.back().name.c_str(), 0, 0, 0);
-  U2LOG("composite: part pack %s requested", name.c_str());
+  oUnload(name, a, b);
 }
 
-void RequestPacksFor(uint8_t* ride) {
-  for (int i = 0; i < kSharedPackCount; ++i)
-    if (const char* n = Var<const char*>(kSharedPacks + 4 * i)) RequestPack(n);
-  for (int slot : {kSlotFrontWheel, kSlotRearWheel}) {
-    uint8_t* part = At<uint8_t*>(ride, 0x590 + 4 * slot);
-    if (!part) continue;
-    const char* brand = RimBrand(part);
-    U2LOG("composite: rim slot %d %s, brand %s", slot, PartName(part, nullptr), brand ? brand : "(stock)");
-    if (!brand || !brand[0] || std::strlen(brand) >= 0x1E3) continue;
-    char name[0x200];
-    std::snprintf(name, sizeof name, "CARS\\WHEELS\\GEOMETRY_%s.BIN", brand);
-    RequestPack(name);
-  }
+void __cdecl PackWalkDetour(int mode) {
+  oPackWalk(mode);
+  if (mode != 1) return;
+  // The next load has taken its own reference: drop ours (the cars that used them went with the old race).
+  for (const std::string& n : g_held) oUnload(n.c_str(), 0, 0);
+  if (!g_held.empty()) U2LOG("composite: %zu kept part packs handed back to the load", g_held.size());
+  g_held.clear();
+  g_chooseWanted = true;
 }
 
-// True once every requested pack is in and merged.
-bool PacksReady() {
-  bool ready = true;
-  for (Pack& p : g_packs) {
-    if (p.merged) continue;
-    if (FilePending(kResourceFiles, nullptr, p.name.c_str())) {
-      ready = false;
-      continue;
-    }
-    MergeChunks(p.name.c_str());
-    p.merged = true;
-    U2LOG("composite: part pack %s loaded", p.name.c_str());
+void InstallPackHold() {
+  // Entry bytes from u2re: mov eax, [esp+4]; sub esp, 0xC / mov eax, [esp+0xC]; mov ecx, [esp+8] / sub esp, 0x200.
+  if (!hook::EntryIs(kKeepChunks, "\x8B\x44\x24\x04\x83\xEC\x0C", 7) ||
+      !hook::EntryIs(kUnloadFile, "\x8B\x44\x24\x0C\x8B\x4C\x24\x08", 8) ||
+      !hook::EntryIs(kPackWalk, "\x81\xEC\x00\x02\x00\x00", 6)) {
+    U2LOG("composite: part pack functions' entry bytes differ (another mod?); spawned cars may lack aftermarket parts");
+    return;
   }
-  return ready;
-}
-
-// After the last spawned car's render info is gone: keep what the race's cars use, unload the rest (as load state 5).
-void ReleasePacks() {
-  for (Pack& p : g_packs) {
-    if (!p.merged) MergeChunks(p.name.c_str());  // waits for a load still pending
-    KeepUsedChunks(p.name.c_str());
-    UnloadResourceFile(p.name.c_str(), 0, 0);
-  }
-  if (!g_packs.empty()) U2LOG("composite: %zu part packs released", g_packs.size());
-  g_packs.clear();
+  if (hook::Create(kPackWalk, &PackWalkDetour, &oPackWalk, "part pack walk (composite)") &&
+      hook::Create(kUnloadFile, &UnloadDetour, &oUnload, "resource unload (composite)"))
+    hook::Create(kKeepChunks, &KeepDetour, &oKeep, "keep used chunks (composite)");
 }
 
 }  // namespace
@@ -504,7 +530,6 @@ void StartLoad(Car& c) {
   sp.handle = Loader_Load(kLoader, nullptr, sp.ride, 0, 0);
   Loader_Commit(kLoader, nullptr, 0, 0);
   sp.loadMs = GetTickCount();
-  RequestPacksFor(sp.ride);
   sp.state = SpawnState::Loading;
   U2LOG("composite: load %s (model %d, type %d) h=%08X skin %d; car memory free %d KB, largest %d KB (purged %d)",
         c.name.c_str(), sp.model, m.idx, sp.handle, sp.skin, freeB / 1024, largest / 1024, purged);
@@ -700,7 +725,7 @@ void Tick() {
     Spawn& sp = *c.spawn;
     if (sp.state == SpawnState::Waiting) StartLoad(c);
     else if (sp.state == SpawnState::Loading) {
-      if (Loader_IsLoaded(kLoader, nullptr, sp.handle) && PacksReady()) FinishLoad(c);
+      if (Loader_IsLoaded(kLoader, nullptr, sp.handle)) FinishLoad(c);
       else if (GetTickCount() - sp.loadMs > 20000) {
         U2LOG("composite: %s did not load in 20 s", c.name.c_str());
         sp.state = SpawnState::Failed;
@@ -824,7 +849,6 @@ void RemoveSpawned() {
     s.cars.erase(s.cars.begin() + i);
   }
   if (s.selected >= Count()) s.selected = Count() - 1;
-  ReleasePacks();
 }
 
 void RemoveSelected() {
@@ -833,9 +857,6 @@ void RemoveSelected() {
   FreeSpawn(*c);
   s.cars.erase(s.cars.begin() + s.selected);
   if (s.selected >= Count()) s.selected = Count() - 1;
-  bool anySpawned = false;
-  for (const Car& k : s.cars) anySpawned |= k.kind == Kind::Spawned;
-  if (!anySpawned) ReleasePacks();
 }
 
 bool PoseAt(const uint8_t* car, float t, CarPose* out) {
@@ -878,6 +899,7 @@ void RaiseCarMemory() {
 }
 
 bool InstallDraw() {
+  InstallPackHold();
   // Entry bytes from u2re: push ebp; mov ebp, esp; and esp, -16; sub esp, 0x314.
   if (!hook::EntryIs(kCarPass, "\x55\x8B\xEC\x83\xE4\xF0\x81\xEC\x14\x03\x00\x00", 12)) {
     U2LOG("composite: car pass 0x6316D0 entry bytes differ (another mod?); spawned cars are not drawn");
