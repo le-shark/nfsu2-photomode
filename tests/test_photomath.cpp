@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "composite_math.h"
 #include "follow.h"
 #include "frame.h"
 #include "grid.h"
@@ -605,4 +606,46 @@ TEST(WatermarkPlacement) {
   CHECK_NEAR(r.h, 328, 1e-3);
   CHECK_NEAR(r.x, 1312 + 48, 1e-3);
   CHECK_NEAR(r.y, 2160 - 48 - 328, 1e-3);
+}
+
+// Composite mode (feasibility, 2026-11-06): a staged car's arc, its plane on the ground.
+TEST(CompositeArcStraightAndCircle) {
+  using namespace photomode::composite;
+  Vec3 p;
+  float yaw;
+  Arc({1, 2, 3}, 0, 20, 0, 0.5f, &p, &yaw);  // straight along +x
+  CHECK_NEAR(p.x, 11, 1e-4);
+  CHECK_NEAR(p.y, 2, 1e-4);
+  CHECK_NEAR(yaw, 0, 1e-6);
+  const float v = 10, w = 0.5f, r = v / w;  // left turn: a circle of radius 20 around (0, 20)
+  Arc({0, 0, 0}, 0, v, w, u2::kPi / w, &p, &yaw);  // half way round
+  CHECK_NEAR(p.x, 0, 1e-3);
+  CHECK_NEAR(p.y, 2 * r, 1e-3);
+  CHECK_NEAR(yaw, u2::kPi, 1e-5);
+  Arc({0, 0, 0}, u2::kPi / 2, v, w, 0.3f, &p, &yaw);  // every point stays on its circle
+  CHECK_NEAR(u2::Length(p - Vec3{-r, 0, 0}), r, 1e-3);
+  CHECK(YawRate(10, 0.1f, 2.6f) > 0);
+  CHECK_NEAR(YawRate(10, 0, 2.6f), 0, 1e-6);
+}
+
+TEST(CompositePlaneAndRows) {
+  using namespace photomode::composite;
+  const float x[4] = {1.3f, 1.3f, -1.3f, -1.3f}, y[4] = {0.8f, -0.8f, 0.8f, -0.8f};
+  float z[4], z0, a, b;
+  for (int i = 0; i < 4; ++i) z[i] = 5 + 0.1f * x[i] - 0.05f * y[i];
+  CHECK(FitPlane(x, y, z, &z0, &a, &b));
+  CHECK_NEAR(z0, 5, 1e-4);
+  CHECK_NEAR(a, 0.1f, 1e-4);
+  CHECK_NEAR(b, -0.05f, 1e-4);
+  Vec3 rows[3];
+  Rows(0.7f, a, b, rows);
+  for (int r = 0; r < 3; ++r) CHECK_NEAR(u2::Length(rows[r]), 1, 1e-4);
+  CHECK_NEAR(u2::Dot(rows[0], rows[1]), 0, 1e-4);
+  CHECK_NEAR(u2::Dot(rows[0], rows[2]), 0, 1e-4);
+  CHECK(rows[0].z > 0);  // climbing
+  CHECK(rows[2].z > 0.99f);
+  const Vec3 c = u2::Cross(rows[0], rows[1]);  // forward x left = up, as Car+0x90
+  CHECK_NEAR(u2::Dot(c, rows[2]), 1, 1e-4);
+  CHECK_NEAR(WrapDeg(190), -170, 1e-4);
+  CHECK_NEAR(HeadingOf({0, 1, 0}), u2::kPi / 2, 1e-5);
 }

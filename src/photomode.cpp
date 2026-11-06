@@ -14,6 +14,8 @@
 
 #include "accum.h"
 #include "capture.h"
+#include "composite.h"
+#include "composite_math.h"
 #include "focusprobe.h"
 #include "follow.h"
 #include "frame.h"
@@ -155,6 +157,9 @@ struct PhotoMode {
   // Wheel Angle row: only what is drawn (WheelScope), per car, forgotten on closing and on Drive.
   struct WheelSet { uint8_t* car; float deg; };
   std::vector<WheelSet> wheels;
+  // Composite mode (feasibility, 2026-11-06; composite.h): the exposure time the staged cars are drawn at (0 outside a
+  // shutter capture), set in Tick before the frame renders.
+  float compositeT = 0;
   Mat4 viewProj{};              // view 1's, without the sample jitter (ProjDetour), for the tags
   bool viewProjValid = false;
   float particleCarry = 0;      // shutter exposures: particle time not stepped yet (ParticleStepDetour)
@@ -269,7 +274,16 @@ void EnsureOutputDir() { SHCreateDirectoryExA(nullptr, g->cfg.outputDir.c_str(),
 // their pose in different places, so every read goes through these.
 bool InGarage() { return g->scene == Scene::Garage; }
 int Subjects(RacerCar* out, int max) {
-  if (!InGarage()) return RacerCars(out, max);
+  if (!InGarage()) {  // and the composite mode's staged traffic cars, numbered -1, -2, ...
+    int n = RacerCars(out, max);
+    for (int k = 0; k < composite::Count() && n < max; ++k) {
+      uint8_t* c = composite::Get(k)->car;
+      bool listed = false;
+      for (int i = 0; i < n; ++i) listed |= out[i].car == c;
+      if (!listed) out[n++] = {c, -(k + 1)};
+    }
+    return n;
+  }
   uint8_t* cars[kMaxCars];
   const int n = FrontEndCars(cars, max < kMaxCars ? max : kMaxCars);
   for (int i = 0; i < n; ++i) out[i] = {cars[i], i + 1};
@@ -293,6 +307,8 @@ int TargetIndex(const RacerCar* cars, int n) {
 
 uint8_t* TargetCar() { return g->target ? g->target : DefaultSubject(); }
 
+CarPose PoseOf(uint8_t* car, const Vec3& fallback);
+
 bool UpdateAnchor() {
   // A racer that drops out (finished, parked) hands the orbit back to the player, except while the
   // shutter is open: the exposure stays on the car it started with (Car* live for the session).
@@ -302,7 +318,8 @@ bool UpdateAnchor() {
   }
   uint8_t* car = TargetCar();
   if (!car) return false;
-  g->anchor = SubjectPos(car);
+  // A staged car (composite mode) is circled where it is drawn, not where it really is.
+  g->anchor = !InGarage() && composite::Contains(car) ? PoseOf(car, SubjectPos(car)).pos : SubjectPos(car);
   return true;
 }
 
@@ -310,6 +327,7 @@ bool UpdateAnchor() {
 // 0x4C93B8..0x4C93F0); in free roam (race type [0x89E7B0] == 0, verified-in-binary.md) a number.
 constexpr uintptr_t kRaceType = 0x89E7B0;
 std::string RacerName(const RacerCar& c) {
+  if (c.racer < 0) return "Extra car " + std::to_string(-c.racer);
   if (Var<int>(kRaceType) != 0)
     if (auto driver = *reinterpret_cast<uint8_t**>(c.car + 0x14)) {
       const char* name = reinterpret_cast<const char*>(driver + 0x90C);
@@ -354,6 +372,7 @@ void CycleTarget(int dir) {
 // are not unit vectors (car not set up yet) fall back to the world axes.
 CarPose PoseOf(uint8_t* car, const Vec3& fallback) {
   CarPose c{fallback, {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+  if (car && !InGarage() && composite::PoseAt(car, g->compositeT, &c)) return c;  // staged: where it is drawn
   if (car) {
     Vec3 axes[3];
     SubjectAxes(car, axes);
@@ -923,6 +942,7 @@ void LogFrontEndCars() {
 
 void Enter(Scene scene) {
   g->scene = scene;
+  composite::SyncWorld();
   g->rows = RowsFor(scene);
   menu::SetRowCount(static_cast<int>(g->rows.size()));
   LoadWatermarks();
@@ -1441,6 +1461,89 @@ void HandleDriveControls() {
   UpdateRig(ri, 0);
 }
 
+// ---- composite mode (feasibility build, 2026-11-06; composite.h) ------------------------------------------------------
+// Keys only for this test: N add a car where the camera aims, P move the selected one there, O select the next,
+// Delete remove it, , / . heading (5 deg, Ctrl 1), U / J speed (10 km/h, Ctrl 1), K / L steer left / right (1 deg,
+// Ctrl 0.1). The selected car becomes the Focus Target.
+// Where the view's centre ray meets the static world, else 15 m ahead on the ground under that point.
+bool AimGround(Vec3* at) {
+  const CamPose cam = RigPose();
+  const Vec3 dir = Normalize(cam.fwd);
+  float d;
+  if (WorldRayHit(cam.eye, dir, 300, &d)) {
+    *at = cam.eye + dir * d;
+    return true;
+  }
+  Vec3 flat = Normalize(Vec3{dir.x, dir.y, 0});
+  if (Length(flat) < 0.5f) return false;
+  const Vec3 p = cam.eye + flat * 15;
+  if (!WorldRayHit(p + Vec3{0, 0, 2}, {0, 0, -1}, 60, &d)) return false;
+  *at = p + Vec3{0, 0, 2 - d};
+  return true;
+}
+
+void CompositeToast() {
+  const composite::Car* c = composite::SelectedCar();
+  if (!c) {
+    Toast(composite::Count() ? "No extra car selected" : "No extra cars");
+    return;
+  }
+  char b[96];
+  std::snprintf(b, sizeof b, "Extra car %d/%d: %.0f km/h, steer %.1f %s, heading %.0f", composite::Selected() + 1,
+                composite::Count(), c->speedKmh, std::fabs(c->steerDeg), c->steerDeg > 0 ? "L" : c->steerDeg < 0 ? "R" : "",
+                c->headingDeg);
+  Toast(b, 4);
+}
+
+void HandleCompositeKeys() {
+  Input& in = g->input;
+  const bool fine = in.KeyDown(VK_CONTROL);
+  bool changed = false;
+  if (in.KeyPressed('N')) {
+    Vec3 at;
+    if (!AimGround(&at)) Toast("Aim at the ground to place a car");
+    else {
+      const CamPose cam = RigPose();
+      // Side on, driving to the right of the frame (the classic panning shot).
+      const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
+      if (!composite::Add(at, heading)) Toast("No more cars to borrow");
+      else changed = true;
+    }
+  }
+  composite::Car* c = composite::SelectedCar();
+  if (in.KeyPressed('O') && composite::Count()) {
+    composite::Select(composite::Selected() + 1);
+    c = composite::SelectedCar();
+    changed = true;
+  }
+  if (c && in.KeyPressed('P')) {
+    if (Vec3 at; AimGround(&at)) c->at = at, changed = true;
+    else Toast("Aim at the ground to move the car");
+  }
+  if (c && in.KeyPressed(VK_DELETE)) {
+    if (g->target == c->car) g->target = nullptr;
+    composite::RemoveSelected();
+    c = composite::SelectedCar();
+    changed = true;
+  }
+  if (c) {
+    const float dh = fine ? 1.f : 5.f, dv = fine ? 1.f : 10.f, ds = fine ? 0.1f : 1.f;
+    if (in.KeyPressed(VK_OEM_COMMA)) c->headingDeg = composite::WrapDeg(c->headingDeg + dh), changed = true;
+    if (in.KeyPressed(VK_OEM_PERIOD)) c->headingDeg = composite::WrapDeg(c->headingDeg - dh), changed = true;
+    if (in.KeyPressed('U')) c->speedKmh = Clamp(c->speedKmh + dv, 0.f, 350.f), changed = true;
+    if (in.KeyPressed('J')) c->speedKmh = Clamp(c->speedKmh - dv, 0.f, 350.f), changed = true;
+    if (in.KeyPressed('K')) c->steerDeg = Clamp(c->steerDeg + ds, -40.f, 40.f), changed = true;
+    if (in.KeyPressed('L')) c->steerDeg = Clamp(c->steerDeg - ds, -40.f, 40.f), changed = true;
+  }
+  if (!changed) return;
+  if (c) {
+    g->target = c->car;
+    UpdateAnchor();
+  }
+  RestartPreview();
+  CompositeToast();
+}
+
 void HandleControls(float dt) {
   Input& in = g->input;
   const PadState& pad = in.Pad();
@@ -1457,6 +1560,7 @@ void HandleControls(float dt) {
   if (in.KeyPressed('T') && !InGarage()) g->racerTags = !g->racerTags;  // racers only
   // The garage has no rain; a DriveKey set to R stays the Drive key.
   if (in.KeyPressed('R') && !InGarage() && g->cfg.driveKey != 'R') ToggleRain();
+  if (!InGarage()) HandleCompositeKeys();
   if (DriveAllowed(g->scene) && (in.KeyPressed(g->cfg.driveKey) || in.PadPressed(PadBack))) {
     StartDrive();
     return;
@@ -1624,6 +1728,12 @@ void Tick() {
       // A fresh 1x capture counts from 0 while the preview's mean is still on screen (resetBeforeSample).
       const int count = super ? g->bigAccum.Count() : g->resetBeforeSample ? 0 : g->accum.Count();
       CaptureFrame cf = g->capture.BeginFrame(count, g->lastDt);
+      // Composite mode: sample k of N is drawn k / N of the shutter in (the world steps shutter / N between samples).
+      {
+        const CaptureParams& cp = g->capture.Params();
+        g->compositeT = cf.sample && cp.shutterSec > 0 && cp.sample.samples > 0
+                            ? cp.shutterSec * count / cp.sample.samples : 0;
+      }
       const bool tiles = g->capture.Params().sample.tiles > 1 && !super;
       if (cf.newTile) g->accum.Reset();
       g->frame.sample = cf.sample;
@@ -1647,6 +1757,7 @@ void Tick() {
     }
     ApplyCamera(g->lastDt);
   } else {
+    g->compositeT = 0;
     HandleControls(dt);
     if (g->state == State::Off) return;
     if (g->driving) {
@@ -1778,6 +1889,7 @@ void ResolvePhoto(IDirect3DDevice9* dev, Accum& acc) {
 // mirror, letterbox and FE comes next (0x5D2B5A..0x5D2B60). Skipped by the game on frames without 3D.
 void __cdecl Render3DDetour() {
   WheelScope wheels;
+  composite::Scope staged(g->state != State::Off && !InGarage(), g->compositeT);
   // 2x sample frame: the whole 3D pass renders into the 2W x 2H target (Begin/End always pair up
   // inside this call), and the sample is folded in while that target is still bound.
   const bool super = g->state == State::Capturing && g->capture.Params().supersample && g->super.Ready();

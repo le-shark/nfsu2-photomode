@@ -38,6 +38,7 @@ u2_add_script(photomode NFSU2PhotoMode
   src/overlay.cpp
   src/focusprobe.cpp
   src/tags.cpp
+  src/composite.cpp
   src/wsfgamma.cpp
   src/photomode.rc
   ${SHADER_HEADERS})
