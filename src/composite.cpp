@@ -1039,8 +1039,55 @@ Car* Add(const Vec3& at, float headingDeg) {
   return &s.cars.back();
 }
 
+namespace {
+// ---- more car memory for spawned cars ---------------------------------------------------------------------------------
+// [game] 2026-11-06 (diagnostic run, evidence crash4): a car that does not fit in the car pool (pool 4) makes the
+// loader strip the paint of live cars, ours included, and only World cars are rebuilt -> our menu car draws freed
+// textures (crash 0x5CEB38). The pool was not short of memory but of one unbroken piece: free memory went 7.7 -> 12.7
+// MB while the largest block stayed 5514 KB. So we give the pool one more large unbroken region, the way the game
+// itself grows it for races: 0x610750 allocates (race size - base size) and hands it over with AddMemoryToPool
+// 0x440090 cdecl(pool, ptr, size), which adds the size to the pool's total (+0x24) and frees the region into the
+// pool's address-sorted, coalescing free list (0x43FA50: block header +8 size, +0xC 0x44443333) [checked]. Pool 4 is
+// created once (0x610720 from 0x57FD40) and never destroyed (the only pool destroy 0x4400B0 call is pool 0, 0x5FF718)
+// [checked], so the region is added once per game session and stays (it serves race and menu cars alike). Taken
+// from Windows (VirtualAlloc), outside the game's own heap; sized from the largest free address range (the exe is
+// not large-address aware: 2 GB) and logged.
+auto AddMemoryToPool = Fn<void(__cdecl*)(int, void*, int)>(0x440090);
+constexpr size_t kExtraCarMemory = 64u << 20;
+bool g_poolGrown = false;
+
+size_t LargestFreeAddressRange() {
+  size_t best = 0;
+  MEMORY_BASIC_INFORMATION mbi;
+  for (uintptr_t a = 0x10000; a < 0x7FFF0000 && VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi);
+       a = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize)
+    if (mbi.State == MEM_FREE && mbi.RegionSize > best) best = mbi.RegionSize;
+  return best;
+}
+
+void GrowCarPool() {
+  if (g_poolGrown || !Var<void*>(0x828154 + 4 * kCarPool)) return;
+  g_poolGrown = true;
+  const size_t range = LargestFreeAddressRange();
+  size_t size = kExtraCarMemory;
+  if (size > range / 4) size = (range / 4) & ~static_cast<size_t>(0xFFFF);  // leave the game most of what is free
+  const int freeA = CountFreeMemory(kCarPool), largestA = LargestMalloc(kCarPool);
+  void* block = size >= (8u << 20) ? VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : nullptr;
+  if (!block) {
+    U2LOG("composite: car memory not grown (largest free address range %zu MB)", range >> 20);
+    return;
+  }
+  AddMemoryToPool(kCarPool, block, static_cast<int>(size));
+  U2LOG("composite: car memory grown by %zu MB at %p (largest free address range was %zu MB): free %d -> %d KB, "
+        "largest block %d -> %d KB",
+        size >> 20, block, range >> 20, freeA / 1024, CountFreeMemory(kCarPool) / 1024, largestA / 1024,
+        LargestMalloc(kCarPool) / 1024);
+}
+}  // namespace
+
 Car* AddSpawned(const Vec3& at, float headingDeg, int model) {
   SyncWorld();
+  GrowCarPool();
   const int skin = FreeSkin();
   if (!skin) return nullptr;
   void* mem = _aligned_malloc(sizeof(Spawn), 16);
