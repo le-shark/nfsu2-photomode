@@ -154,6 +154,89 @@ std::vector<Model> ListModels() {
 
 int g_maxLoadBytes = 0;
 
+// ---- the part packs a car's aftermarket parts come from (research docs/research/2026-11-06-composite-wheels.md) -------
+// A CarRenderInfo resolves each part's model by name hash when it is built and keeps 0 when the solid is not in memory
+// (0x634A8A..0x634ABD); it loads nothing. Rims of a brand are in CARS\WHEELS\GEOMETRY_<brand>.BIN (format 0x7A0AAC),
+// spoilers, mirrors, roof scoops, exhausts, brakes and audio parts in the 11 shared packs named by the table 0x86658C
+// (filled at boot from 0x7FA978..0x7FA9A0, 0x77D850..0x77D8C6). The race loads them all at load state 4 and merges
+// them (0x57F030 mode 1: LoadResourceFile 0x4941C0(name, 0, 0, 0); 0x57F5F3: 0x48DC60(name)), then at state 5 keeps
+// only the chunks its cars use (mode 3: 0x48DAE0(name)) and unloads the rest (mode 2: 0x4941F0(name, 0, 0)) [checked
+// 0x57F0AC..0x57F182]. So a part no race car uses is gone by the time our car is built ([game] 2026-11-06: a My Cars
+// Eclipse drew without tyres and rims). We do the same: load and merge before the car is built, keep and unload when
+// the last spawned car is gone. 0x48D3C0 thiscall(0x82DBC8; name) is non-zero while that file is still pending (the
+// merge itself waits on it, 0x48DC6A..0x48DC8A) [checked]. A rim part's brand: 0x610000 thiscall(part) -> char*
+// ([0x8A1CB0] + u16 part+8 * 4), as the race's own brand walk (0x57F126) [checked]; front / rear rims are part slots
+// 29 / 30 (Unlimiter CarSlotID.h).
+auto LoadResourceFile = Fn<void(__cdecl*)(const char*, int, int, int)>(0x4941C0);
+auto UnloadResourceFile = Fn<void(__cdecl*)(const char*, int, int)>(0x4941F0);
+auto KeepUsedChunks = Fn<void(__cdecl*)(const char*)>(0x48DAE0);
+auto MergeChunks = Fn<void(__cdecl*)(const char*)>(0x48DC60);
+auto FilePending = Fn<int(__fastcall*)(void*, void*, const char*)>(0x48D3C0);
+auto PartBrand = Fn<const char*(__fastcall*)(void*, void*)>(0x610000);
+void* const kResourceFiles = reinterpret_cast<void*>(0x82DBC8);
+constexpr uintptr_t kSharedPacks = 0x86658C;
+constexpr int kSharedPackCount = 11;
+constexpr int kSlotFrontWheel = 29, kSlotRearWheel = 30;
+
+struct Pack {
+  std::string name;
+  bool merged = false;
+};
+std::vector<Pack> g_packs;  // loaded by us, held while any spawned car exists
+
+void RequestPack(const std::string& name) {
+  for (const Pack& p : g_packs)
+    if (p.name == name) return;
+  if (GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    U2LOG("composite: part pack %s not found; skipped", name.c_str());
+    return;
+  }
+  g_packs.push_back({name});
+  LoadResourceFile(g_packs.back().name.c_str(), 0, 0, 0);
+  U2LOG("composite: part pack %s requested", name.c_str());
+}
+
+void RequestPacksFor(uint8_t* ride) {
+  for (int i = 0; i < kSharedPackCount; ++i)
+    if (const char* n = Var<const char*>(kSharedPacks + 4 * i)) RequestPack(n);
+  for (int slot : {kSlotFrontWheel, kSlotRearWheel}) {
+    uint8_t* part = At<uint8_t*>(ride, 0x590 + 4 * slot);
+    if (!part) continue;
+    const char* brand = PartBrand(part, nullptr);
+    if (!brand || !brand[0] || std::strlen(brand) >= 0x1E3) continue;
+    char name[0x200];
+    std::snprintf(name, sizeof name, "CARS\\WHEELS\\GEOMETRY_%s.BIN", brand);
+    RequestPack(name);
+  }
+}
+
+// True once every requested pack is in and merged.
+bool PacksReady() {
+  bool ready = true;
+  for (Pack& p : g_packs) {
+    if (p.merged) continue;
+    if (FilePending(kResourceFiles, nullptr, p.name.c_str())) {
+      ready = false;
+      continue;
+    }
+    MergeChunks(p.name.c_str());
+    p.merged = true;
+    U2LOG("composite: part pack %s loaded", p.name.c_str());
+  }
+  return ready;
+}
+
+// After the last spawned car's render info is gone: keep what the race's cars use, unload the rest (as load state 5).
+void ReleasePacks() {
+  for (Pack& p : g_packs) {
+    if (!p.merged) MergeChunks(p.name.c_str());  // waits for a load still pending
+    KeepUsedChunks(p.name.c_str());
+    UnloadResourceFile(p.name.c_str(), 0, 0);
+  }
+  if (!g_packs.empty()) U2LOG("composite: %zu part packs released", g_packs.size());
+  g_packs.clear();
+}
+
 }  // namespace
 
 enum class SpawnState { Waiting, Loading, Ready, Failed };
@@ -396,6 +479,7 @@ void StartLoad(Car& c) {
   sp.handle = Loader_Load(kLoader, nullptr, sp.ride, 0, 0);
   Loader_Commit(kLoader, nullptr, 0, 0);
   sp.loadMs = GetTickCount();
+  RequestPacksFor(sp.ride);
   sp.state = SpawnState::Loading;
   U2LOG("composite: load %s (model %d, type %d) h=%08X skin %d; car memory free %d KB, largest %d KB (purged %d)",
         c.name.c_str(), sp.model, m.idx, sp.handle, sp.skin, freeB / 1024, largest / 1024, purged);
@@ -439,6 +523,11 @@ void FinishLoad(Car& c) {
   UpdateLightOwner(sp, p0);
   BuildCarLights(At<void*>(sp.fe, kFeCri), nullptr, sp.standin);  // builds the pack and links it, as 0x63A5A0
   sp.lightsLinked = true;
+  {
+    auto cri = At<uint8_t*>(sp.fe, kFeCri);
+    U2LOG("composite: %s wheel models front %p rear %p (0 = not drawn)", c.name.c_str(), At<void*>(cri, 0x1B48),
+          At<void*>(cri, 0x1B68));
+  }
   sp.state = SpawnState::Ready;
   c.car = sp.fe;
   const int freeA = CountFreeMemory(kCarPool), used = sp.freeBefore - freeA;
@@ -584,7 +673,7 @@ void Tick() {
     Spawn& sp = *c.spawn;
     if (sp.state == SpawnState::Waiting) StartLoad(c);
     else if (sp.state == SpawnState::Loading) {
-      if (Loader_IsLoaded(kLoader, nullptr, sp.handle)) FinishLoad(c);
+      if (Loader_IsLoaded(kLoader, nullptr, sp.handle) && PacksReady()) FinishLoad(c);
       else if (GetTickCount() - sp.loadMs > 20000) {
         U2LOG("composite: %s did not load in 20 s", c.name.c_str());
         sp.state = SpawnState::Failed;
@@ -708,6 +797,7 @@ void RemoveSpawned() {
     s.cars.erase(s.cars.begin() + i);
   }
   if (s.selected >= Count()) s.selected = Count() - 1;
+  ReleasePacks();
 }
 
 void RemoveSelected() {
@@ -716,6 +806,9 @@ void RemoveSelected() {
   FreeSpawn(*c);
   s.cars.erase(s.cars.begin() + s.selected);
   if (s.selected >= Count()) s.selected = Count() - 1;
+  bool anySpawned = false;
+  for (const Car& k : s.cars) anySpawned |= k.kind == Kind::Spawned;
+  if (!anySpawned) ReleasePacks();
 }
 
 bool PoseAt(const uint8_t* car, float t, CarPose* out) {
