@@ -267,12 +267,15 @@ void __cdecl UnloadDetour(const char* name, int a, int b) {
   oUnload(name, a, b);
 }
 
-// Free memory over every game pool (CountFreeMemory 0x43E8E0 reads pool i from 0x828154 + 4i, else 0x82802C + 4i)
-// [checked 0x43E8E0..0x43E905].
+// Free memory over the game's own memory pools. CountFreeMemory 0x43E8E0 reads pool i from 0x828154 + 4i (a pool
+// object 0x828218 + i * 0x58, set by InitPool 0x440330) and walks it (0x43E860) [checked]. Only those: when that entry
+// is 0 it instead jumps through [entry + 0x14] of a second table 0x82802C (set by 0x43CB00), which is not an
+// allocator for every index ([game] 2026-11-07, evidence crash6-leaving-race.log: our earlier loop over both tables
+// jumped to 0x34110 on leaving a race).
 int TotalFree() {
   int sum = 0;
   for (int i = 0; i < 16; ++i)
-    if (Var<void*>(0x828154 + 4 * i) || Var<void*>(0x82802C + 4 * i)) sum += CountFreeMemory(i);
+    if (Var<void*>(0x828154 + 4 * i)) sum += CountFreeMemory(i);
   return sum;
 }
 
