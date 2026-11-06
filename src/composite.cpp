@@ -519,8 +519,6 @@ int FreeSkin() {
   return 0;
 }
 
-void LogRecords(const char* when);  // diagnostics, below
-
 // A car's paint is a composite texture that stands in for DUMMY_SKIN<n> (SetCompositeSkin 0x61C280 writes
 // bStringHash("DUMMY_SKIN%d") at ride+0x584, format 0x7A8664 [checked]); the loader copies the ride into its record at
 // +0x20 (0x637860 -> 0x633A40, +0x584 copied at 0x633A8B) [checked], so record+0x5A4 is the record's skin. The records
@@ -621,7 +619,6 @@ void StartLoad(Car& c) {
   sp.state = SpawnState::Loading;
   U2LOG("composite: load %s (model %d, type %d) h=%08X skin %d; car memory free %d KB, largest %d KB (purged %d)",
         c.name.c_str(), sp.model, m.idx, sp.handle, sp.skin, freeB / 1024, largest / 1024, purged);
-  LogRecords("after Load");
 }
 
 void FinishLoad(Car& c) {
@@ -671,7 +668,6 @@ void FinishLoad(Car& c) {
   }
   sp.state = SpawnState::Ready;
   c.car = sp.fe;
-  LogRecords("after FinishLoad");
   const int freeA = CountFreeMemory(kCarPool), used = sp.freeBefore - freeA;
   if (used > g_maxLoadBytes) g_maxLoadBytes = used;
   U2LOG("composite: %s loaded after %u ms; fe %p cri %p; wheelbase %.2f origin %.3f; car memory used %d KB, free %d KB",
@@ -730,181 +726,8 @@ void PrepareFrame() {
 
 bool Active() { return s.drawActive && Var<uint8_t*>(addr::pWorld) == s.world && Var<int>(addr::GameFlowState) == 6; }
 
-// ---- DIAGNOSTICS (logging only, no behaviour change): the composite crash 0x5CEB38 ----------------------------------
-// Research docs/research/2026-11-06-composite-carloader-crash.md and -crash-forensics.md (workspace). Hypothesis to
-// prove or refute in one run: a car load that does not fit makes the loader strip a LIVE record's textures
-// (RemoveSomething 0x63A1B0 -> UnloadSkinPerms 0x639F20 on live records, 0x63A1F6..0x63A22F), refreshes only World cars
-// of that type (0x5F4650, 0x63A25E), and our menu car's CarRenderInfo keeps a TextureInfo pointer into the freed chunk.
-// Each hook only logs and calls the original with the same arguments.
-using UnloadSkinPermsFn = int(__fastcall*)(void*, void*, uint8_t*);         // thiscall(loader; skin) ret 4
-using RemoveSomethingFn = int(__fastcall*)(void*, void*, int);              // thiscall(loader; force) ret 4
-using UnloadRideFn = int(__fastcall*)(void*, void*, uint8_t*, int);         // thiscall(loader; record, flag) ret 8
-using RefreshRenderInfoFn = void(__cdecl*)(int);                            // cdecl(car type)
-UnloadSkinPermsFn oUnloadSkinPerms;
-RemoveSomethingFn oRemoveSomething;
-UnloadRideFn oUnloadRide;
-RefreshRenderInfoFn oRefreshRenderInfo;
-constexpr size_t kRecHandle = 0x123C, kRecRefs = 8, kRecBusy = 0xC, kRecPriority = 0x10, kRecType = 0x910,
-                 kRecSkinObj = 0x95C, kRecSkinHash = 0x5A4, kSkinInRec = 0xCF0, kSkinPermState = 0x308;
-
-int RecType(uint8_t* rec) {
-  uint8_t* cti = At<uint8_t*>(rec, kRecType);
-  return cti ? static_cast<int>((cti - Var<uint8_t*>(kCarTypes)) / 0x890) : -1;
-}
-
-// "ours car N" for one of our handles, else "game".
-std::string Owner(int handle) {
-  for (size_t i = 0; i < s.cars.size(); ++i)
-    if (s.cars[i].spawn && s.cars[i].spawn->handle == handle) {
-      char b[48];
-      std::snprintf(b, sizeof b, "ours car %zu (%s)", i + 1, s.cars[i].name.c_str());
-      return b;
-    }
-  return "game";
-}
-
-std::string RecText(uint8_t* rec) {
-  char b[200];
-  uint8_t* skin = At<uint8_t*>(rec, kRecSkinObj);
-  std::snprintf(b, sizeof b, "rec %p h=%08X refs %d busy %d prio %d type %d skinhash %08X perm %d [%s]", rec,
-                At<int>(rec, kRecHandle), At<int>(rec, kRecRefs), At<int>(rec, kRecBusy), At<int>(rec, kRecPriority),
-                RecType(rec), At<uint32_t>(rec, kRecSkinHash), skin ? At<uint8_t>(skin, kSkinPermState) : -1,
-                Owner(At<int>(rec, kRecHandle)).c_str());
-  return b;
-}
-
-void LogRecords(const char* when) {
-  auto head = static_cast<uint8_t*>(kLoader) + 0x58;
-  int n = 0;
-  for (uint8_t* r = At<uint8_t*>(head, 0); r && r != head && n < 128; r = At<uint8_t*>(r, 0), ++n)
-    U2LOG("diag: records %s: %s", when, RecText(r).c_str());
-  U2LOG("diag: records %s: %d in the loader; car pool free %d KB, largest %d KB", when, n,
-        CountFreeMemory(kCarPool) / 1024, LargestMalloc(kCarPool) / 1024);
-}
-
-int __fastcall UnloadSkinPermsDetour(void* loader, void*, uint8_t* skin) {
-  uint8_t* rec = skin - kSkinInRec;
-  const int before = CountFreeMemory(kCarPool);
-  const std::string what = RecText(rec);
-  const int r = oUnloadSkinPerms(loader, nullptr, skin);
-  U2LOG("diag: UnloadSkinPerms(ret %p) %s -> %d, car pool freed %d KB", _ReturnAddress(), what.c_str(), r,
-        (CountFreeMemory(kCarPool) - before) / 1024);
-  return r;
-}
-
-int __fastcall RemoveSomethingDetour(void* loader, void*, int force) {
-  const int before = CountFreeMemory(kCarPool);
-  const int r = oRemoveSomething(loader, nullptr, force);
-  U2LOG("diag: RemoveSomething(force %d, ret %p) -> %d, car pool freed %d KB, free %d KB, largest %d KB", force,
-        _ReturnAddress(), r, (CountFreeMemory(kCarPool) - before) / 1024, CountFreeMemory(kCarPool) / 1024,
-        LargestMalloc(kCarPool) / 1024);
-  return r;
-}
-
-int __fastcall UnloadRideDetour(void* loader, void*, uint8_t* rec, int flag) {
-  const std::string what = RecText(rec);
-  const int r = oUnloadRide(loader, nullptr, rec, flag);
-  U2LOG("diag: UnloadRideInfo(flag %d, ret %p) %s -> %d", flag, _ReturnAddress(), what.c_str(), r);
-  return r;
-}
-
-void __cdecl RefreshRenderInfoDetour(int type) {
-  U2LOG("diag: RefreshAllRenderInfo(type %d, ret %p): World cars of this type rebuilt; menu cars are not", type,
-        _ReturnAddress());
-  oRefreshRenderInfo(type);
-}
-
-// Is this TextureInfo pointer freed (pool fill 0xEEEEEEEE, 0x43FAFA)? SEH-guarded read.
-bool FreedTi(uintptr_t ti) {
-  if (!ti || ti == 0xFFFFFFFF) return false;
-  __try {
-    return *reinterpret_cast<const uint32_t*>(ti) == 0xEEEEEEEE;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    return true;
-  }
-}
-
-uint32_t SafeU32(uintptr_t a) {
-  __try {
-    return *reinterpret_cast<const uint32_t*>(a);
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    return 0xBAADF00D;
-  }
-}
-
-std::vector<uintptr_t> g_reported;  // freed pointers already logged (once each)
-
-void ReportFreed(int car, const char* where, int slot, uintptr_t holder, uintptr_t ti, uint32_t hash) {
-  for (uintptr_t r : g_reported)
-    if (r == holder) return;
-  g_reported.push_back(holder);
-  U2LOG("diag: FREED TEXTURE in car %d (%s): %s slot %d, pointer at %p -> TI %p, texture hash %08X", car,
-        car > 0 && car <= static_cast<int>(s.cars.size()) ? s.cars[car - 1].name.c_str() : "?", where, slot,
-        reinterpret_cast<void*>(holder), reinterpret_cast<void*>(ti), hash);
-}
-
-// Every TextureInfo pointer our CarRenderInfo keeps (forensics doc section 4; carloader doc finding 2): its direct ones
-// CRI+0x33C..+0x348, each model's replacement table ([M+0x10], count [M+0x14], 0x10-byte entries: +4 hash, +8 TI,
-// 0x4905A0) and its solid's texture table ([[M+0xC]+0x2C], count byte solid+0x19, 8-byte entries {hash, TI}).
-int ScanCri(int car, uint8_t* cri) {
-  int bad = 0;
-  for (int i = 0; i < 4; ++i) {
-    const uintptr_t holder = reinterpret_cast<uintptr_t>(cri + 0x33C + 4 * i);
-    const uintptr_t ti = SafeU32(holder);
-    if (FreedTi(ti)) ReportFreed(car, "CRI direct +0x33C..", i, holder, ti, 0), ++bad;
-  }
-  for (int k = 0; k < 0x1F8; ++k) {
-    const uintptr_t m = SafeU32(reinterpret_cast<uintptr_t>(cri + 0x17A8 + 4 * k));
-    if (!m || m == 0xBAADF00D) continue;
-    const uintptr_t table = SafeU32(m + 0x10);
-    const int count = static_cast<int>(SafeU32(m + 0x14));
-    if (table && table != 0xBAADF00D && count > 0 && count < 512)
-      for (int e = 0; e < count; ++e) {
-        const uintptr_t holder = table + 0x10 * e + 8;
-        const uintptr_t ti = SafeU32(holder);
-        if (FreedTi(ti)) ReportFreed(car, "model replacement", k, holder, ti, SafeU32(table + 0x10 * e + 4)), ++bad;
-      }
-    const uintptr_t solid = SafeU32(m + 0xC);
-    if (!solid || solid == 0xBAADF00D) continue;
-    const int nTex = static_cast<int>(SafeU32(solid + 0x18) >> 8 & 0xFF);
-    const uintptr_t tex = SafeU32(solid + 0x2C);
-    if (!tex || tex == 0xBAADF00D) continue;
-    for (int t = 0; t < nTex; ++t) {
-      const uintptr_t holder = tex + 8 * t + 4;
-      const uintptr_t ti = SafeU32(holder);
-      if (FreedTi(ti)) ReportFreed(car, "solid texture table", k, holder, ti, SafeU32(tex + 8 * t)), ++bad;
-    }
-  }
-  return bad;
-}
-
-int g_drawingCar = 0;  // 1-based car being drawn by us, 0 = none (printed with each freed-texture report)
-
-void DiagBeforeDraw(Spawn& sp) {
-  g_drawingCar = 0;
-  for (size_t i = 0; i < s.cars.size(); ++i)
-    if (s.cars[i].spawn == &sp) g_drawingCar = static_cast<int>(i) + 1;
-  if (const int bad = ScanCri(g_drawingCar, At<uint8_t*>(sp.fe, kFeCri)))
-    U2LOG("diag: car %d is about to be drawn with %d freed texture pointer(s) (frame %d)", g_drawingCar, bad,
-          Var<int>(kRenderFrames));
-}
-
-void InstallDiagnostics() {
-  // Entry bytes from u2re: sub esp, 0x114 (0x639F20, 0x63A000) / push ebx; push ebp; mov ebx, ecx (0x63A1B0) /
-  // mov eax, [0x890080] (0x5F4650).
-  if (hook::EntryIs(0x639F20, "\x81\xEC\x14\x01\x00\x00", 6))
-    hook::Create(0x639F20, &UnloadSkinPermsDetour, &oUnloadSkinPerms, "diag UnloadSkinPerms");
-  if (hook::EntryIs(0x63A1B0, "\x53\x55\x8B\xD9", 4))
-    hook::Create(0x63A1B0, &RemoveSomethingDetour, &oRemoveSomething, "diag RemoveSomething");
-  if (hook::EntryIs(0x63A000, "\x81\xEC\x14\x01\x00\x00", 6))
-    hook::Create(0x63A000, &UnloadRideDetour, &oUnloadRide, "diag UnloadRideInfo");
-  if (hook::EntryIs(0x5F4650, "\xA1\x80\x00\x89\x00", 5))
-    hook::Create(0x5F4650, &RefreshRenderInfoDetour, &oRefreshRenderInfo, "diag RefreshAllRenderInfo");
-}
-
 // Render with the stand-in as CRI+0 for this call only.
 void RenderSpawned(Spawn& sp, void* view, const float* body, int a8, int a9, int a10, int a11, int a12) {
-  DiagBeforeDraw(sp);
   uint8_t* cri = At<uint8_t*>(sp.fe, kFeCri);
   uint8_t* S = sp.standin;
   At<void*>(cri, 0) = S;
@@ -1218,7 +1041,6 @@ void RaiseCarMemory() {
 
 bool InstallDraw() {
   InstallPackHold();
-  InstallDiagnostics();
   // Entry bytes from u2re: push ebp; mov ebp, esp; and esp, -16; sub esp, 0x314.
   if (!hook::EntryIs(kCarPass, "\x55\x8B\xEC\x83\xE4\xF0\x81\xEC\x14\x03\x00\x00", 12)) {
     U2LOG("composite: car pass 0x6316D0 entry bytes differ (another mod?); spawned cars are not drawn");
