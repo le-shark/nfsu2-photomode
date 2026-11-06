@@ -121,25 +121,10 @@ bool Prepare(std::string* why) {
   // An Intro / Ending NIS of the race holds the same names: loading them twice is not clean (lookups, unload), so
   // then we load nothing and use its copies [research section 3].
   s.reuse = Var<uint8_t*>(kNisFiles) != reinterpret_cast<uint8_t*>(kNisFiles) || Var<uint8_t>(kNisQueued);
-  // Check ([game] 2026-11-07, user: "spawning a guy made my car's headlights a tad dimmer"): the walker's tail
-  // re-resolves the car light flare textures 0x82CC10[3] (HEADLIGHTFLAREINNER / OUTER, HEADLIGHTGLOW, 0x4908F0 by hash
-  // through 0x4901D0) when [0x82DAB4] is set, and the mirror textures 0x8707E8[3] (0x4887C0 -> 0x5B98B0) [checked].
-  // Log them before and after, with the crowd setting, to see whether anything the car's lights use changes.
-  auto logLights = [](const char* when) {
-    char b[200];
-    int n = std::snprintf(b, sizeof b, "crowd: %s: crowd setting %d, refresh flags %d %d %d, flare textures", when,
-                          Var<int>(kCrowdEnable), Var<int>(0x82DAAC), Var<int>(0x82DAB0), Var<int>(0x82DAB4));
-    for (int i = 0; i < 3; ++i) n += std::snprintf(b + n, sizeof b - n, " %p", Var<void*>(0x82CC10 + 4 * i));
-    n += std::snprintf(b + n, sizeof b - n, ", mirror textures");
-    for (int i = 0; i < 3; ++i) n += std::snprintf(b + n, sizeof b - n, " %p", Var<void*>(0x8707E8 + 4 * i));
-    U2LOG("%s", b);
-  };
-  logLights("before the load");
   if (!s.reuse) {
     LoadChunks(s.buf + kLoadBegin, static_cast<int>(kLoadEnd - kLoadBegin));
     s.loaded = true;
   }
-  logLights("after the load");
   const bool skel = FindSkeleton(StringHash("Bip02")) != nullptr;
   const bool solid = FindSolid(StringHash("CROWD_MALE_01"), 0) != nullptr;
   const bool tex = FindTexture(StringHash("CAP"), 0, 0) != nullptr;
@@ -240,16 +225,6 @@ bool Add(const Vec3& at, float yawDeg, std::string* why) {
           dx, dy, std::sqrt((q[0] - at.x) * (q[0] - at.x) + (q[1] - at.y) * (q[1] - at.y)));
   }
   s.people.push_back(e);
-  // Check ([game] 2026-11-07, user: the car's light "changes on further spawns"; the flare and mirror textures did
-  // not change, log 01:17). Each lit person takes a 0x1C0-byte light context from the per-frame scratch pool
-  // (0x401E30 at 0x61D2F0); that pool is 0x64000 bytes (0x48CD90) and a request past its end returns 0 and only
-  // counts the overflow (0x401E4F..0x401E67), and car Render takes its own scratch from it too. The frame-end
-  // routine 0x488800 keeps last frame's use [0x82DA7C], the most ever used [0x82DA78] and the largest overflow
-  // [0x82DA74] [checked]. Logged with each person: whether the pool runs out as people are added.
-  U2LOG("crowd: frame scratch pool: last frame %d KB, most %d KB of %d KB, largest overflow %d KB (with %zu people "
-        "drawn before this one)",
-        Var<int>(0x82DA7C) / 1024, Var<int>(0x82DA78) / 1024, 0x64000 / 1024, Var<int>(0x82DA74) / 1024,
-        s.people.size() - 1);
   const float* w = reinterpret_cast<const float*>(node + 0x10);
   U2LOG("crowd: person %zu = record %X (flags %X, t %.2f s) at (%.1f %.1f %.1f) yaw %.0f: node %p model %p anim %p "
         "palette %p grounded %d bonemap %d world (%.1f %.1f %.1f)",

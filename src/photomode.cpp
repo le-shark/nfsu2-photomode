@@ -1538,7 +1538,9 @@ void HandleCompositeKeys() {
       changed = true;
     }
   }
-  if (in.KeyPressed('G')) {  // crowd spike: a spectator where the camera aims (Shift: remove the last one)
+  // V, not G: NFSU2 Extra Options binds G to its headlight toggle (Off / Low / High, its INI [Hotkeys] Headlights = 71)
+  // and reads it while photo mode is open ([game] 2026-11-07: each crowd spawn stepped the car's headlight halos).
+  if (in.KeyPressed('V')) {  // crowd spike: a spectator where the camera aims (Shift: remove the last one)
     if (in.KeyDown(VK_SHIFT)) {
       crowd::RemoveLast();
       char b[48];
