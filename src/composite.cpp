@@ -167,7 +167,12 @@ struct Spawn {
   DWORD loadMs = 0;
   int freeBefore = 0;
   Wheels wheels;
-  uint8_t* owner = nullptr;  // the light owner (kCarSize, zeroed; BuildCarLights)
+  // The stand-in Car (docs/research/2026-11-06-composite-standin-car.md): never in the World list or the car tables;
+  // set as CRI+0 only for our own Render / flare calls, so the game's shadow, flares and reflection run for it.
+  uint8_t* standin = nullptr;
+  uint8_t* driver = nullptr;    // its DriverInfo: type 2 (racer), else zero
+  uint8_t* collision = nullptr; // its collision object: our table (slot 0x7C = 0x59E590), +0xC = the volume
+  uint32_t volumeHash = 0;
   bool lightsLinked = false;
   // Draw buffers, alive until the queue flush (Render may keep pointers to them).
   alignas(16) float pos[4];
@@ -238,17 +243,68 @@ bool Compute(const Car& c, float t, Pose* out, Wheels* wOut = nullptr) {
   return Compute(c, w, t, out);
 }
 
-// The light owner follows the drawn pose; the headlights are on when the player's are (Car+0x93D).
+// Stand-in Car fields every path reads (research standin-car, scripted scan of Render 0x620AE0) [checked there]:
+// +0x14 DriverInfo (+4 = 2: the trunk-audio block is skipped as for racers, 0x6306D1), +0x30 = 0 (0x620CCF), +0x3C the
+// collision object (shadow block, 0x62190E), +0x3F4..+0x3F7 = 1 (each wheel drawn, 0x6275A2..0x62762A), +0x424 = 4 (LOD,
+// 0x6211CB), +0x50 / +0xD0 / +0x5B0 = 0 (pose through 0x60BCC0, 0x620F65), +0x554 the CRI, +0x5C4 a collider (ground
+// queries 0x621785, 0x620E90, 0x622400; ctor 0x5E0B40 as the Car ctor 0x6042C6, dtor 0x5E0BF0), +0x93D / +0x944
+// headlights / brakes (0x60C940, 0x60F550), +0x958 = 0 (no damage record, 0x621094). Nothing writes into it but the
+// collider's own cache.
+constexpr size_t kDriverSize = 0x940;
+auto ColliderCtor = Fn<void(__fastcall*)(void*, void*)>(0x5E0B40);
+auto ColliderDtor = Fn<void(__fastcall*)(void*, void*)>(0x5E0BF0);
+// The collision volume of a car type: hash 0x61C320 thiscall(ride) (`<TYPE>_CV`), else 0x610310 thiscall(ride); lookup
+// 0x5A18C0 cdecl(hash, offset or 0) in list 0x86B598 (the Car's collision sub-object does this, 0x5AECFF..0x5AED4C)
+// [checked]; a non-null second argument writes the shared volume (+0x40..+0x48), so we pass 0. The car collision body's
+// slot 0x7C returns [this+0xC] for argument 0; the plain getter 0x59E590 (mov eax, [ecx+0xC]; ret 4) does just that.
+auto VolumeHashA = Fn<uint32_t(__fastcall*)(void*, void*)>(0x61C320);
+auto VolumeHashB = Fn<uint32_t(__fastcall*)(void*, void*)>(0x610310);
+auto FindVolume = Fn<void*(__cdecl*)(uint32_t, void*)>(0x5A18C0);
+uintptr_t g_collisionVtbl[64];
+
+bool EnsureStandin(Spawn& sp) {
+  if (sp.standin) return true;
+  sp.standin = static_cast<uint8_t*>(GameMalloc(kCarSize));
+  sp.driver = static_cast<uint8_t*>(GameMalloc(kDriverSize));
+  sp.collision = static_cast<uint8_t*>(GameMalloc(0x40));
+  if (!sp.standin || !sp.driver || !sp.collision) return false;
+  std::memset(sp.standin, 0, kCarSize);
+  std::memset(sp.driver, 0, kDriverSize);
+  std::memset(sp.collision, 0, 0x40);
+  if (!g_collisionVtbl[0])
+    for (uintptr_t& e : g_collisionVtbl) e = 0x59E590;
+  At<void*>(sp.collision, 0) = g_collisionVtbl;
+  At<int>(sp.driver, 4) = 2;
+  uint8_t* S = sp.standin;
+  At<void*>(S, 0x14) = sp.driver;
+  At<int>(S, 0x424) = 4;
+  for (int i = 0; i < 4; ++i) S[0x3F4 + i] = 1;
+  At<int>(S, 0x5B4) = -1;
+  ColliderCtor(S + 0x5C4, nullptr);
+  return true;
+}
+
+// The stand-in follows the drawn pose; the headlights are on when the player's are (Car+0x93D).
 void UpdateLightOwner(Spawn& sp, const Pose& p) {
-  if (!sp.owner) return;
+  if (!sp.standin) return;
+  uint8_t* S = sp.standin;
+  auto o = reinterpret_cast<float*>(S + 0x50);
+  o[0] = p.pos.x, o[1] = p.pos.y, o[2] = p.pos.z, o[3] = 1;
+  auto d = reinterpret_cast<float*>(S + 0xD0);
+  for (int r = 0; r < 3; ++r) d[r * 4] = p.rows[r].x, d[r * 4 + 1] = p.rows[r].y, d[r * 4 + 2] = p.rows[r].z, d[r * 4 + 3] = 0;
+  d[12] = d[13] = d[14] = 0, d[15] = 1;
+  S[0x944] = 0;  // brakes off
+  if (sp.volumeHash) {
+    void* vol = FindVolume(sp.volumeHash, nullptr);
+    At<void*>(sp.collision, 0xC) = vol;
+    At<void*>(S, 0x3C) = vol ? sp.collision : nullptr;  // none: the shadow block is skipped
+  }
   const float* cg = sp.wheels.cg;
   const Vec3 c = p.pos + p.rows[0] * cg[0] + p.rows[1] * cg[1] + p.rows[2] * cg[2];
-  auto pos = reinterpret_cast<float*>(sp.owner + 0x60);
+  auto pos = reinterpret_cast<float*>(sp.standin + 0x60);
   pos[0] = c.x, pos[1] = c.y, pos[2] = c.z;
-  auto rows = reinterpret_cast<float*>(sp.owner + 0x90);
-  for (int r = 0; r < 3; ++r) rows[r * 4] = p.rows[r].x, rows[r * 4 + 1] = p.rows[r].y, rows[r * 4 + 2] = p.rows[r].z;
-  rows[15] = 1;
-  if (uint8_t* player = PlayerCar()) sp.owner[kHeadlightsOn] = player[kHeadlightsOn];
+  std::memcpy(S + 0x90, S + 0xD0, 0x40);
+  if (uint8_t* player = PlayerCar()) sp.standin[kHeadlightsOn] = player[kHeadlightsOn];
 }
 
 // Takes a pack out of the dynamic light list only if it is in it (the list may have been rebuilt meanwhile).
@@ -277,7 +333,12 @@ void FreeSpawn(Car& c) {
     FECar_dtor(sp->fe, nullptr);
     GameFree(sp->fe);
   }
-  if (sp->owner) GameFree(sp->owner);
+  if (sp->standin) {
+    ColliderDtor(sp->standin + 0x5C4, nullptr);
+    GameFree(sp->standin);
+  }
+  if (sp->driver) GameFree(sp->driver);
+  if (sp->collision) GameFree(sp->collision);
   if (sp->handle) Loader_Unload(kLoader, nullptr, sp->handle);
   if (sp->ride) _aligned_free(sp->ride);
   sp->~Spawn();
@@ -358,18 +419,25 @@ void FinishLoad(Car& c) {
     sp.why = "no render info";
     return;
   }
-  if (!sp.owner) sp.owner = static_cast<uint8_t*>(GameMalloc(kCarSize));
-  if (!sp.owner) {
+  if (!EnsureStandin(sp)) {
     sp.state = SpawnState::Failed;
     sp.why = "out of memory";
     return;
   }
-  std::memset(sp.owner, 0, kCarSize);
-  At<void*>(sp.owner, kCri) = At<void*>(sp.fe, kFeCri);
+  At<void*>(sp.standin, kCri) = At<void*>(sp.fe, kFeCri);
+  At<void*>(sp.standin, 0x10) = sp.ride;
+  At<const void*>(sp.standin, kCpi) = RideCpi(sp.ride + 0x10, nullptr, 1);
+  sp.volumeHash = VolumeHashA(sp.ride, nullptr);
+  if (!sp.volumeHash || !FindVolume(sp.volumeHash, nullptr)) {
+    const uint32_t b = VolumeHashB(sp.ride, nullptr);
+    if (b && FindVolume(b, nullptr)) sp.volumeHash = b;
+  }
+  U2LOG("composite: %s collision volume %08X %s", c.name.c_str(), sp.volumeHash,
+        FindVolume(sp.volumeHash, nullptr) ? "found (shadow)" : "not found (no shadow)");
   Pose p0;
   Compute(c, sp.wheels, 0, &p0);
   UpdateLightOwner(sp, p0);
-  BuildCarLights(At<void*>(sp.fe, kFeCri), nullptr, sp.owner);  // builds the pack and links it, as 0x63A5A0
+  BuildCarLights(At<void*>(sp.fe, kFeCri), nullptr, sp.standin);  // builds the pack and links it, as 0x63A5A0
   sp.lightsLinked = true;
   sp.state = SpawnState::Ready;
   c.car = sp.fe;
@@ -402,33 +470,101 @@ void BuildWheels(Spawn& sp, float travel, float steerRad) {
 }
 
 bool g_loggedDraw = false;
-void __cdecl CarPassDetour(void* view) {
-  oCarPass(view);
-  if (!s.drawActive || Var<uint8_t*>(addr::pWorld) != s.world) return;
+int g_preparedFrame = -1;
+float g_preparedT = -1;
+constexpr uintptr_t kRenderFrames = 0x870818;  // render frame counter, runs while paused (verified-in-binary.md)
+
+bool Drawable(const Car& c) {
+  return c.kind == Kind::Spawned && c.spawn && c.spawn->state == SpawnState::Ready && c.spawn->fe &&
+         At<void*>(c.spawn->fe, kFeCri) && c.spawn->standin;
+}
+
+// Once per frame, before the first of our draws (the road reflection 0x631250 runs at 0x5CAB6C, before the car pass at
+// 0x5CB32A): each spawned car's pose at the frame's time into its stand-in, its wheels, its lights (0x60F550).
+void PrepareFrame() {
+  const int frame = Var<int>(kRenderFrames);
+  if (frame == g_preparedFrame && s.drawT == g_preparedT) return;
+  g_preparedFrame = frame;
+  g_preparedT = s.drawT;
   for (Car& c : s.cars) {
-    if (c.kind != Kind::Spawned || !c.spawn || c.spawn->state != SpawnState::Ready) continue;
+    if (!Drawable(c)) continue;
     Spawn& sp = *c.spawn;
-    void* cri = At<void*>(sp.fe, kFeCri);
-    if (!cri) continue;
     Pose p;
     if (!Compute(c, sp.wheels, s.drawT, &p)) continue;
-    sp.pos[0] = p.pos.x, sp.pos[1] = p.pos.y, sp.pos[2] = p.pos.z, sp.pos[3] = 1;
-    for (int r = 0; r < 3; ++r) {
-      sp.body[r * 4] = p.rows[r].x, sp.body[r * 4 + 1] = p.rows[r].y, sp.body[r * 4 + 2] = p.rows[r].z;
-      sp.body[r * 4 + 3] = 0;
-    }
-    sp.body[12] = sp.body[13] = sp.body[14] = 0, sp.body[15] = 1;  // row 3 of a race car's body matrix ([game] log)
-    BuildWheels(sp, p.travel, p.steerRad);
-    // The car's own lights (its "Car Lights" pack, CRI+0x1F88: the headlamps that light the road and other cars) follow
-    // the pose, as the car pass does for every Car right before Render (0x60F550 at 0x6317DF) [checked].
     UpdateLightOwner(sp, p);
-    UpdateLights(cri, nullptr, sp.owner);
-    CarRender(cri, nullptr, view, reinterpret_cast<const void*>(kRenderArg2), sp.pos, sp.body, &sp.spinSteer[0][0],
-              &sp.steer[0][0], &sp.spinSteer[0][0], 0, 0, 0, Var<int>(kRenderArg11), Var<int>(kRenderArg12));
+    BuildWheels(sp, p.travel, p.steerRad);
+    UpdateLights(At<void*>(sp.fe, kFeCri), nullptr, sp.standin);
+  }
+}
+
+bool Active() { return s.drawActive && Var<uint8_t*>(addr::pWorld) == s.world && Var<int>(addr::GameFlowState) == 6; }
+
+// Render with the stand-in as CRI+0 for this call only.
+void RenderSpawned(Spawn& sp, void* view, const float* body, int a8, int a9, int a10, int a11, int a12) {
+  uint8_t* cri = At<uint8_t*>(sp.fe, kFeCri);
+  uint8_t* S = sp.standin;
+  At<void*>(cri, 0) = S;
+  CarRender(cri, nullptr, view, reinterpret_cast<const void*>(kRenderArg2), reinterpret_cast<float*>(S + 0x50), body,
+            &sp.spinSteer[0][0], &sp.steer[0][0], &sp.spinSteer[0][0], a8, a9, a10, a11, a12);
+  At<void*>(cri, 0) = nullptr;
+}
+
+void __cdecl CarPassDetour(void* view) {
+  oCarPass(view);
+  if (!Active()) return;
+  PrepareFrame();
+  for (Car& c : s.cars) {
+    if (!Drawable(c)) continue;
+    Spawn& sp = *c.spawn;
+    RenderSpawned(sp, view, reinterpret_cast<float*>(sp.standin + 0xD0), 0, 0, 0, Var<int>(kRenderArg11),
+                  Var<int>(kRenderArg12));
     if (!g_loggedDraw) {
       g_loggedDraw = true;
-      U2LOG("composite: first draw of %s (view %p) at (%.1f %.1f %.1f)", c.name.c_str(), view, p.pos.x, p.pos.y, p.pos.z);
+      auto o = reinterpret_cast<const float*>(sp.standin + 0x50);
+      U2LOG("composite: first draw of %s (view %p) at (%.1f %.1f %.1f)", c.name.c_str(), view, o[0], o[1], o[2]);
     }
+  }
+}
+
+// The wet-road reflection, view 4: RenderRoadReflectionCars 0x631250 cdecl(view), plain ret; gates [0x8026CC],
+// [0x8026C8], GameState 6 (0x63125C..0x631279); a racer is drawn with its body matrix's row 2 negated (the LOD >= 3
+// branch 0x6313CD..0x6313E7) and Render(view, 0x7F3F00, pos, mirrored, w1, w2, w3, 0x401, 0, 1, 2, 2)
+// (0x631665..0x63169E) [checked].
+constexpr uintptr_t kReflection = 0x631250;
+CarPassFn oReflection;
+alignas(16) float g_mirror[16];
+void __cdecl ReflectionDetour(void* view) {
+  oReflection(view);
+  if (!Active() || !Var<int>(0x8026CC) || !Var<int>(0x8026C8)) return;
+  PrepareFrame();
+  for (Car& c : s.cars) {
+    if (!Drawable(c)) continue;
+    Spawn& sp = *c.spawn;
+    std::memcpy(g_mirror, sp.standin + 0xD0, sizeof g_mirror);
+    g_mirror[8] = -g_mirror[8], g_mirror[9] = -g_mirror[9], g_mirror[10] = -g_mirror[10];
+    RenderSpawned(sp, view, g_mirror, 0x401, 0, 1, 2, 2);
+  }
+}
+
+// Headlight and tail-light flares: RenderFlares 0x61AE90 cdecl(view, type), plain ret; gates [0x8026C8], [0x7F3D40],
+// [0x870CE4], GameState 6 (0x61AE99..0x61AECD); per Car: CarRenderInfo 0x615630 thiscall(CRI; view, pos, body, 0, type,
+// 0) ret 0x18 (0x61AFB3..0x61AFE1) [checked]. The flares follow the stand-in's +0x93D / +0x944.
+constexpr uintptr_t kFlares = 0x61AE90;
+using FlaresFn = void(__cdecl*)(void*, int);
+FlaresFn oFlares;
+auto CarFlares = Fn<void(__fastcall*)(void*, void*, void*, const float*, const float*, int, int, int)>(0x615630);
+void __cdecl FlaresDetour(void* view, int type) {
+  oFlares(view, type);
+  if (!Active() || !Var<int>(0x8026C8) || !Var<int>(0x7F3D40) || !Var<int>(0x870CE4)) return;
+  PrepareFrame();
+  for (Car& c : s.cars) {
+    if (!Drawable(c)) continue;
+    Spawn& sp = *c.spawn;
+    uint8_t* cri = At<uint8_t*>(sp.fe, kFeCri);
+    uint8_t* S = sp.standin;
+    At<void*>(cri, 0) = S;
+    CarFlares(cri, nullptr, view, reinterpret_cast<float*>(S + 0x50), reinterpret_cast<float*>(S + 0xD0), 0, type, 0);
+    At<void*>(cri, 0) = nullptr;
   }
 }
 }  // namespace
@@ -547,6 +683,7 @@ void CycleModel(int dir) {
   Spawn& sp = *c->spawn;
   const int model = sp.model + dir;
   // Drop the old car (its render info, then the ride) and load the next one into the same slot.
+  if (sp.standin) At<void*>(sp.standin, kCri) = nullptr;
   if (sp.fe) {
     UnlinkLights(sp);
     if (At<void*>(sp.fe, kFeCri)) FECar_ReInit(sp.fe, nullptr, nullptr);
@@ -626,7 +763,15 @@ bool InstallDraw() {
     U2LOG("composite: car pass 0x6316D0 entry bytes differ (another mod?); spawned cars are not drawn");
     return false;
   }
-  return hook::Create(kCarPass, &CarPassDetour, &oCarPass, "car pass (composite)");
+  if (!hook::Create(kCarPass, &CarPassDetour, &oCarPass, "car pass (composite)")) return false;
+  // Optional: without them the spawned cars have no road reflection / no light flares. Entry bytes from u2re.
+  if (hook::EntryIs(kReflection, "\x55\x8B\xEC\x83\xE4\xF0\x81\xEC\xB4\x03\x00\x00", 12))
+    hook::Create(kReflection, &ReflectionDetour, &oReflection, "road reflection cars (composite)");
+  else U2LOG("composite: road reflection 0x631250 entry bytes differ (another mod?); no reflection of spawned cars");
+  if (hook::EntryIs(kFlares, "\x55\x8B\xEC\x83\xE4\xF0\x83\xEC\x34", 9))
+    hook::Create(kFlares, &FlaresDetour, &oFlares, "flares (composite)");
+  else U2LOG("composite: flares 0x61AE90 entry bytes differ (another mod?); no flares on spawned cars");
+  return true;
 }
 
 void SetDrawState(bool active, float t) {
