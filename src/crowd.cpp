@@ -240,6 +240,16 @@ bool Add(const Vec3& at, float yawDeg, std::string* why) {
           dx, dy, std::sqrt((q[0] - at.x) * (q[0] - at.x) + (q[1] - at.y) * (q[1] - at.y)));
   }
   s.people.push_back(e);
+  // Check ([game] 2026-11-07, user: the car's light "changes on further spawns"; the flare and mirror textures did
+  // not change, log 01:17). Each lit person takes a 0x1C0-byte light context from the per-frame scratch pool
+  // (0x401E30 at 0x61D2F0); that pool is 0x64000 bytes (0x48CD90) and a request past its end returns 0 and only
+  // counts the overflow (0x401E4F..0x401E67), and car Render takes its own scratch from it too. The frame-end
+  // routine 0x488800 keeps last frame's use [0x82DA7C], the most ever used [0x82DA78] and the largest overflow
+  // [0x82DA74] [checked]. Logged with each person: whether the pool runs out as people are added.
+  U2LOG("crowd: frame scratch pool: last frame %d KB, most %d KB of %d KB, largest overflow %d KB (with %zu people "
+        "drawn before this one)",
+        Var<int>(0x82DA7C) / 1024, Var<int>(0x82DA78) / 1024, 0x64000 / 1024, Var<int>(0x82DA74) / 1024,
+        s.people.size() - 1);
   const float* w = reinterpret_cast<const float*>(node + 0x10);
   U2LOG("crowd: person %zu = record %X (flags %X, t %.2f s) at (%.1f %.1f %.1f) yaw %.0f: node %p model %p anim %p "
         "palette %p grounded %d bonemap %d world (%.1f %.1f %.1f)",
