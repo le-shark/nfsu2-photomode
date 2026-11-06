@@ -121,10 +121,25 @@ bool Prepare(std::string* why) {
   // An Intro / Ending NIS of the race holds the same names: loading them twice is not clean (lookups, unload), so
   // then we load nothing and use its copies [research section 3].
   s.reuse = Var<uint8_t*>(kNisFiles) != reinterpret_cast<uint8_t*>(kNisFiles) || Var<uint8_t>(kNisQueued);
+  // Check ([game] 2026-11-07, user: "spawning a guy made my car's headlights a tad dimmer"): the walker's tail
+  // re-resolves the car light flare textures 0x82CC10[3] (HEADLIGHTFLAREINNER / OUTER, HEADLIGHTGLOW, 0x4908F0 by hash
+  // through 0x4901D0) when [0x82DAB4] is set, and the mirror textures 0x8707E8[3] (0x4887C0 -> 0x5B98B0) [checked].
+  // Log them before and after, with the crowd setting, to see whether anything the car's lights use changes.
+  auto logLights = [](const char* when) {
+    char b[200];
+    int n = std::snprintf(b, sizeof b, "crowd: %s: crowd setting %d, refresh flags %d %d %d, flare textures", when,
+                          Var<int>(kCrowdEnable), Var<int>(0x82DAAC), Var<int>(0x82DAB0), Var<int>(0x82DAB4));
+    for (int i = 0; i < 3; ++i) n += std::snprintf(b + n, sizeof b - n, " %p", Var<void*>(0x82CC10 + 4 * i));
+    n += std::snprintf(b + n, sizeof b - n, ", mirror textures");
+    for (int i = 0; i < 3; ++i) n += std::snprintf(b + n, sizeof b - n, " %p", Var<void*>(0x8707E8 + 4 * i));
+    U2LOG("%s", b);
+  };
+  logLights("before the load");
   if (!s.reuse) {
     LoadChunks(s.buf + kLoadBegin, static_cast<int>(kLoadEnd - kLoadBegin));
     s.loaded = true;
   }
+  logLights("after the load");
   const bool skel = FindSkeleton(StringHash("Bip02")) != nullptr;
   const bool solid = FindSolid(StringHash("CROWD_MALE_01"), 0) != nullptr;
   const bool tex = FindTexture(StringHash("CAP"), 0, 0) != nullptr;
