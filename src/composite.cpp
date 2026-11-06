@@ -518,6 +518,46 @@ int FreeSkin() {
   return 0;
 }
 
+// A car's paint is a composite texture that stands in for DUMMY_SKIN<n> (SetCompositeSkin 0x61C280 writes
+// bStringHash("DUMMY_SKIN%d") at ride+0x584, format 0x7A8664 [checked]); the loader copies the ride into its record at
+// +0x20 (0x637860 -> 0x633A40, +0x584 copied at 0x633A8B) [checked], so record+0x5A4 is the record's skin. The records
+// are in the list loader+0x58 (next at +0, handle +0x123C; 0x63AE00 walks it) [checked]. An unloaded car can stay there
+// as a cached record (refcount 0) until the loader evicts it (0x63A1B0 -> 0x63A000) when memory runs short.
+// [game] 2026-11-06, twice: a crash drawing a freed texture (0x5CEB38, EEEEEEEE) right when a load evicted; both times a
+// cached record of ours shared its DUMMY_SKIN number with a live car (we gave M's next model the same number). [INF]
+// Evicting it freed the composite texture the live car was drawn with. So a load never takes a number any record in
+// the loader still has, live or cached.
+uint32_t SkinHash(int k) {
+  char b[32];
+  std::snprintf(b, sizeof b, reinterpret_cast<const char*>(0x7A8664), k);
+  return StringHash(b);
+}
+
+bool SkinInLoader(int k) {
+  const uint32_t h = SkinHash(k);
+  auto head = static_cast<uint8_t*>(kLoader) + 0x58;
+  int guard = 0;
+  for (uint8_t* r = At<uint8_t*>(head, 0); r && r != head && guard < 512; r = At<uint8_t*>(r, 0), ++guard)
+    if (At<uint32_t>(r, 0x5A4) == h) return true;
+  return false;
+}
+
+int PickSkin(const Spawn& self) {
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int k = kFirstSkin; k <= kLastSkin; ++k) {
+      bool used = false;
+      for (const Car& c : s.cars) used |= c.spawn && c.spawn != &self && c.spawn->skin == k;
+      if (!used && !SkinInLoader(k)) return k;
+    }
+    // Every number is still held by a cached record: let the loader drop its cached cars (refcount 0 only), as it
+    // does itself when memory is short; none of them shares a number with a live car of ours.
+    int evicted = 0;
+    while (evicted < 64 && RemoveCachedRide(kLoader, nullptr, 0)) ++evicted;
+    U2LOG("composite: every paint slot was held by a cached car; %d cached cars dropped", evicted);
+  }
+  return 0;
+}
+
 // The model list's entry into our ride, then the load (memory guard as the career preview's StartLoad).
 void StartLoad(Car& c) {
   Spawn& sp = *c.spawn;
@@ -547,6 +587,16 @@ void StartLoad(Car& c) {
     return;
   }
   sp.freeBefore = freeB;
+  const int skin = PickSkin(sp);
+  if (!skin) {
+    sp.state = SpawnState::Failed;
+    sp.why = "no free paint slot";
+    U2LOG("composite: %s skipped: no free paint slot", c.name.c_str());
+    return;
+  }
+  if (skin != sp.skin)
+    U2LOG("composite: %s takes paint slot %d (%d is still held in the car loader)", c.name.c_str(), skin, sp.skin);
+  sp.skin = skin;
   RidePrepare(sp.ride, nullptr, 0, 1, 1, 1);
   SetCompositeSkin(sp.ride, nullptr, sp.skin);
   sp.handle = Loader_Load(kLoader, nullptr, sp.ride, 0, 0);
