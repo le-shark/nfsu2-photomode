@@ -101,6 +101,7 @@ auto RotSteer = Fn<void(__cdecl*)(float*, const float*, int)>(0x5BAE60);
 using RenderFn = void(__fastcall*)(void*, void*, void*, const void*, const float*, const float*, const float*,
                                    const float*, const float*, int, int, int, int, int);
 auto CarRender = Fn<RenderFn>(0x620AE0);
+auto RemoveLightPack = Fn<int(__cdecl*)(void*)>(0x48E3B0);  // cdecl(pack): null-checked unlink [checked]
 constexpr uintptr_t kRenderArg2 = 0x7F3F00, kRenderArg11 = 0x8A1C14, kRenderArg12 = 0x8A1C10;
 // The car pass: cdecl(eView*), plain ret (0x631992), called for the main view (0x5CB32A) and once more (0x5CAE6E); it
 // queues every Car's strips, the flush 0x5CF420 draws them later [checked].
@@ -357,8 +358,20 @@ void __cdecl CarPassDetour(void* view) {
     }
     sp.body[12] = sp.body[13] = sp.body[14] = 0, sp.body[15] = 1;  // row 3 of a race car's body matrix ([game] log)
     BuildWheels(sp, p.travel, p.steerRad);
+    // In GameState 6 Render unlinks the car's own light pack CRI+0x1F88 from the dynamic light list 0x835850 around its
+    // light context (remove 0x48E3B0 at 0x620FC3, add 0x48E380 at 0x62105A) [checked]. A race car's pack is built and
+    // linked by 0x61B2E0 (0x63A5F8); a menu car's never is, so its null links crashed the remove ([game] 2026-11-06:
+    // write to 0 at 0x48E3C0). An unlinked pack is self-linked for the call (the remove is then a no-op) and taken out
+    // of the list again after it (the add appends it unconditionally).
+    auto pack = static_cast<uint8_t*>(cri) + 0x1F88;
+    const bool unlinked = !At<void*>(pack, 0) && !At<void*>(pack, 4);
+    if (unlinked) At<void*>(pack, 0) = At<void*>(pack, 4) = pack;
     CarRender(cri, nullptr, view, reinterpret_cast<const void*>(kRenderArg2), sp.pos, sp.body, &sp.spinSteer[0][0],
               &sp.steer[0][0], &sp.spinSteer[0][0], 0, 0, 0, Var<int>(kRenderArg11), Var<int>(kRenderArg12));
+    if (unlinked) {
+      if (At<void*>(pack, 0) != pack) RemoveLightPack(pack);  // the add put it into the list
+      At<void*>(pack, 0) = At<void*>(pack, 4) = nullptr;
+    }
     if (!g_loggedDraw) {
       g_loggedDraw = true;
       U2LOG("composite: first draw of %s (view %p) at (%.1f %.1f %.1f)", c.name.c_str(), view, p.pos.x, p.pos.y, p.pos.z);
