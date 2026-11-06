@@ -1,28 +1,46 @@
 #pragma once
 // Composite mode, feasibility build (user 2026-11-06, idea for 2.0): extra cars staged in the photo, each "driving" at
-// a chosen speed and steering angle through the exposure. Research: docs/research/2026-11-06-composite-cars.md (workspace).
+// a chosen speed and steering angle through the exposure. Research: docs/research/2026-11-06-composite-cars.md and
+// 2026-11-06-composite-mycars.md (workspace).
 //
-// The game creates every Car at world start (0x6065B0, only caller 0x60A774), so the extra cars are the race's own
-// racers and traffic, borrowed: for the length of Render3D only, the draw fields of each borrowed car are written from
-// our pose at the sample's time t along an arc, its wheels rebuilt with the game's builder, and everything is put back
-// (as WheelScope). The simulation never sees our pose. The borrowed car is no longer drawn where it really is.
+// Two kinds of extra car:
+// - Borrowed: one of the race's own racers or traffic cars. For the length of Render3D only, its draw fields are
+//   written from our pose at the sample's time t along an arc, its wheels rebuilt with the game's builder, and
+//   everything is put back (as WheelScope). It is no longer drawn where it really is.
+// - Spawned: any car of the player's (My Cars, career, then the stock cars), loaded with the game's car loader into a
+//   render-only car of our own (a FrontEndRenderingCar: a CarRenderInfo without a Car, as the garage platform), and
+//   drawn by us in the race's car pass with the race's own argument list, at our pose, with wheel matrices we build
+//   with the game's rotation helpers. No simulation, no AI, no collision.
 #include <cstdint>
+#include <string>
 
 #include "follow.h"
 
 namespace photomode::composite {
 
+enum class Kind { Borrowed, Spawned };
+
+struct Spawn;  // composite.cpp: the ride, the loader handle, the FE car, the draw buffers
+
 struct Car {
+  Kind kind = Kind::Borrowed;
+  // The pointer photo mode uses for it (Focus Target, orbit): the Car for a borrowed one; the FrontEndRenderingCar once
+  // a spawned one has loaded (null until then).
   uint8_t* car = nullptr;
   Vec3 at;              // where it stands at t = 0 (the model origin's ground point)
   float headingDeg = 0; // 0 = +x, towards +y
   float speedKmh = 80;
   float steerDeg = 0;   // front wheels, + = left
-  float spin0[4] = {};  // the wheels' spin angles when borrowed (Car+0x340, radians)
+  float spin0[4] = {};  // the wheels' spin angles at t = 0 (radians)
+  Spawn* spawn = nullptr;
+  std::string name;     // a spawned car's model name
 };
 
-// The world the list belongs to: a new race or free roam forgets it.
+// The world the list belongs to: a new race or free roam forgets it (spawned cars are torn down).
 void SyncWorld();
+// Per frame (main thread, before the frame renders): spawned cars' loads. Also tears everything down when the game
+// leaves the race.
+void Tick();
 int Count();
 const Car* Get(int i);
 int Selected();               // -1 = none
@@ -31,13 +49,30 @@ void Select(int i);
 // Borrows the nearest unused racer, else traffic car (not the player), standing at `at` facing headingDeg. Null when
 // every car is in use.
 Car* Add(const Vec3& at, float headingDeg);
+// A new car of the player's (the model list's entry `model`, wrapped) standing at `at`; loads in the next frames.
+Car* AddSpawned(const Vec3& at, float headingDeg, int model);
+// The selected spawned car takes the next / previous model of the list (reloads).
+void CycleModel(int dir);
+int ModelCount();
 void RemoveSelected();
+// Every spawned car (photo mode closing: they are drawn only while it is open, and never outlive the race).
+void RemoveSpawned();
 void Clear();
 bool Contains(const uint8_t* car);
+bool IsSpawned(const uint8_t* car);
 // The drawn pose at time t (seconds since the shutter opened; 0 outside an exposure), for the camera, focus and tags.
 bool PoseAt(const uint8_t* car, float t, CarPose* out);
+// Status for the toast: "loading", "ready", "failed: ..."
+std::string StateText(const Car& c);
 
-// For the length of one Render3D call: every staged car drawn at time t. Put back on destruction.
+// Raises the race car memory pools (only upward), as the career mod does: read at the next race load.
+void RaiseCarMemory();
+// The car pass hook (spawned cars are drawn there); false when its entry bytes are not the game's.
+bool InstallDraw();
+// The exposure time the draw uses this frame, and whether photo mode is open in a race.
+void SetDrawState(bool active, float t);
+
+// For the length of one Render3D call: every borrowed car drawn at time t. Put back on destruction.
 class Scope {
  public:
   explicit Scope(bool active, float t);

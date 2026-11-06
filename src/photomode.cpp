@@ -160,6 +160,7 @@ struct PhotoMode {
   // Composite mode (feasibility, 2026-11-06; composite.h): the exposure time the staged cars are drawn at (0 outside a
   // shutter capture), set in Tick before the frame renders.
   float compositeT = 0;
+  int spawnModel = 0;  // the model list entry the next spawned car (B) starts with
   Mat4 viewProj{};              // view 1's, without the sample jitter (ProjDetour), for the tags
   bool viewProjValid = false;
   float particleCarry = 0;      // shutter exposures: particle time not stepped yet (ParticleStepDetour)
@@ -278,6 +279,7 @@ int Subjects(RacerCar* out, int max) {
     int n = RacerCars(out, max);
     for (int k = 0; k < composite::Count() && n < max; ++k) {
       uint8_t* c = composite::Get(k)->car;
+      if (!c) continue;  // a spawned car still loading
       bool listed = false;
       for (int i = 0; i < n; ++i) listed |= out[i].car == c;
       if (!listed) out[n++] = {c, -(k + 1)};
@@ -827,7 +829,7 @@ void RestartPreview() {
 // The first step starts from where the car's wheels are; Ctrl: tenths of a degree.
 void StepWheel(int dir) {
   uint8_t* car = TargetCar();
-  if (!car) return;
+  if (!car || composite::IsSpawned(car)) return;  // a spawned car is no Car: its wheels are ours (composite.cpp)
   auto* w = FindWheel(car);
   if (!w) {
     const float natural = static_cast<int16_t>(CarSteer(car)) * 360.0f / 65536;
@@ -1150,6 +1152,9 @@ void Exit(const char* why, bool byPlayer = false) {
   FreeSupersample();
   SetUncapped(false);
   g->wheels.clear();
+  composite::SetDrawState(false, 0);
+  if (g->target && composite::IsSpawned(g->target)) g->target = nullptr;
+  composite::RemoveSpawned();  // drawn only while open; never left to outlive the race
   mute::Set(false);
   SetFePadInput(true);
   Var<int>(addr::RainEnable) = g->saved.rainEnable;
@@ -1462,7 +1467,8 @@ void HandleDriveControls() {
 }
 
 // ---- composite mode (feasibility build, 2026-11-06; composite.h) ------------------------------------------------------
-// Keys only for this test: N add a car where the camera aims, P move the selected one there, O select the next,
+// Keys only for this test: B a new car of the player's where the camera aims (M / Shift+M its model), N borrow a race car
+// there, P move the selected one there, O select the next,
 // Delete remove it, , / . heading (5 deg, Ctrl 1), U / J speed (10 km/h, Ctrl 1), K / L steer left / right (1 deg,
 // Ctrl 0.1). The selected car becomes the Focus Target.
 // Where the view's centre ray meets the static world, else 15 m ahead on the ground under that point.
@@ -1488,10 +1494,11 @@ void CompositeToast() {
     Toast(composite::Count() ? "No extra car selected" : "No extra cars");
     return;
   }
-  char b[96];
-  std::snprintf(b, sizeof b, "Extra car %d/%d: %.0f km/h, steer %.1f %s, heading %.0f", composite::Selected() + 1,
-                composite::Count(), c->speedKmh, std::fabs(c->steerDeg), c->steerDeg > 0 ? "L" : c->steerDeg < 0 ? "R" : "",
-                c->headingDeg);
+  char b[160];
+  const std::string st = composite::StateText(*c);
+  std::snprintf(b, sizeof b, "%d/%d %s%s%s: %.0f km/h, steer %.1f %s, heading %.0f", composite::Selected() + 1,
+                composite::Count(), c->name.c_str(), st.empty() ? "" : " ", st.c_str(), c->speedKmh,
+                std::fabs(c->steerDeg), c->steerDeg > 0 ? "L" : c->steerDeg < 0 ? "R" : "", c->headingDeg);
   Toast(b, 4);
 }
 
@@ -1499,6 +1506,24 @@ void HandleCompositeKeys() {
   Input& in = g->input;
   const bool fine = in.KeyDown(VK_CONTROL);
   bool changed = false;
+  if (in.KeyPressed('B')) {  // a new car of the player's (My Cars, Career, then the stock cars)
+    Vec3 at;
+    if (!AimGround(&at)) Toast("Aim at the ground to place a car");
+    else {
+      const CamPose cam = RigPose();
+      const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
+      if (!composite::AddSpawned(at, heading, g->spawnModel)) Toast("No more cars");
+      else changed = true;
+    }
+  }
+  if (in.KeyPressed('M') && g->cfg.driveKey != 'M') {  // the selected spawned car's model: next (Shift: previous)
+    if (composite::Car* sc = composite::SelectedCar(); sc && sc->kind == composite::Kind::Spawned) {
+      const int dir = in.KeyDown(VK_SHIFT) ? -1 : 1;
+      composite::CycleModel(dir);
+      g->spawnModel = sc->spawn ? g->spawnModel + dir : g->spawnModel;
+      changed = true;
+    }
+  }
   if (in.KeyPressed('N')) {
     Vec3 at;
     if (!AimGround(&at)) Toast("Aim at the ground to place a car");
@@ -1536,7 +1561,7 @@ void HandleCompositeKeys() {
     if (in.KeyPressed('L')) c->steerDeg = Clamp(c->steerDeg - ds, -40.f, 40.f), changed = true;
   }
   if (!changed) return;
-  if (c) {
+  if (c && c->car) {
     g->target = c->car;
     UpdateAnchor();
   }
@@ -1780,6 +1805,8 @@ void Tick() {
       }
     }
   }
+  if (!InGarage()) composite::Tick();  // spawned cars' loads
+  composite::SetDrawState(g->state != State::Off && !InGarage(), g->compositeT);
   if (!menu::Open()) {
     Exit("menu unavailable");
     return;
@@ -2117,6 +2144,9 @@ bool Install() {
     U2LOG("player event thunk 0x605C50: entry bytes differ (another mod?); not hooked");
   else if (!hook::Create(kPlayerEventThunk, &PlayerEventDetour, &oPlayerEvent, "PlayerEvent"))
     U2LOG("player-event hook failed: pad buttons may also act on the car");
+  // Composite mode (feasibility): spawned cars are drawn in the car pass; room for them in the car memory.
+  composite::RaiseCarMemory();
+  composite::InstallDraw();
   // Optional: without it photo mode still opens with its key.
   if (g->cfg.pauseMenuEntry && !pause::Install()) U2LOG("pause menu: no Photo Mode icon (see above)");
   if (!ok) {
