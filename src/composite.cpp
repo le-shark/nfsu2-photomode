@@ -348,6 +348,7 @@ struct State {
 State s;
 
 constexpr float kKmh = 1 / 3.6f;
+constexpr int kMaxSpawned = 7;  // user 2026-11-07; the loader's record pool is the hard limit (AddSpawned)
 constexpr int kFirstSkin = 7, kLastSkin = 20;  // CARS\TEXTURES.BIN holds DUMMY_SKIN1..20 (research cars, [checked data]);
                                                // 1 is the player, 2..6 the race's AI
 
@@ -589,6 +590,19 @@ void StartLoad(Car& c) {
     return;
   }
   sp.freeBefore = freeB;
+  // A free loader record, with two left for the race's own traffic (the record pool: see AddSpawned). Pool fields:
+  // +0x18 used, +0x2C total (full test 0x43CD10, free count 0x43CD20 = +0x2C - +0x18) [checked]. A cached record
+  // (unloaded by M) still counts until the loader evicts it, so let the loader drop cached cars first.
+  auto records = Var<uint8_t*>(0x8A1D00);
+  auto freeRecords = [&] { return records ? At<int>(records, 0x2C) - At<int>(records, 0x18) : 0; };
+  for (int k = 0; k < 8 && freeRecords() < 3 && RemoveCachedRide(kLoader, nullptr, 0); ++k) {
+  }
+  if (freeRecords() < 3) {
+    sp.state = SpawnState::Failed;
+    sp.why = "the game's car slots are full";
+    U2LOG("composite: %s skipped: %d free car loader records", c.name.c_str(), freeRecords());
+    return;
+  }
   const int skin = PickSkin(sp);
   if (!skin) {
     sp.state = SpawnState::Failed;
@@ -1087,6 +1101,14 @@ void GrowCarPool() {
 
 Car* AddSpawned(const Vec3& at, float headingDeg, int model) {
   SyncWorld();
+  // At most 7 spawned cars (user 2026-11-07: "player plus the 7 spawned cars"). The hard limit behind it: the car
+  // loader keeps every loaded car in a fixed pool of 22 records ([0x8A1D00], created at 0x61C743: 0x16 x 0x1240)
+  // [checked]. A race already holds 11 (player, AI, traffic types). [game] 2026-11-07 (evidence crash5): the 12th
+  // spawn was the 23rd record; Load waits for a free record (0x63AE92..0x63AECE), RemoveSomething(1) can only strip
+  // paint from live cars (the player's too) and then stops the game at int3 0x43BD50 (0x63A23B).
+  int spawned = 0;
+  for (const Car& c : s.cars) spawned += c.kind == Kind::Spawned;
+  if (spawned >= kMaxSpawned) return nullptr;
   GrowCarPool();
   const int skin = FreeSkin();
   if (!skin) return nullptr;

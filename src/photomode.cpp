@@ -1521,7 +1521,7 @@ void HandleCompositeKeys() {
     else {
       const CamPose cam = RigPose();
       const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
-      if (!composite::AddSpawned(at, heading, g->spawnModel)) Toast("No more cars");
+      if (!composite::AddSpawned(at, heading, g->spawnModel)) Toast("No more cars (7 at most)");
       else changed = true;
     }
   }
