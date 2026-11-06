@@ -230,7 +230,7 @@ void ChooseWanted() {
       std::snprintf(name, sizeof name, reinterpret_cast<const char*>(kBrandPackFormat), brand);
       if (!Wanted(name)) {
         g_wanted.emplace_back(name);
-        U2LOG("composite: keeping %s loaded for %s", name, m.name.c_str());
+        U2LOG("composite: %s needs %s", m.name.c_str(), name);
       }
     }
   }
@@ -260,19 +260,41 @@ void __cdecl UnloadDetour(const char* name, int a, int b) {
   const auto ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
   if (name && (ret == kUnloadRet1 || ret == kUnloadRet2) && Wanted(name)) {
     g_held.emplace_back(name);
+    U2LOG("composite: keeping %s loaded through the race (pack %u of %zu)", name,
+          static_cast<unsigned>(g_held.size()), g_wanted.size());
     return;
   }
   oUnload(name, a, b);
 }
 
+// Free memory over every game pool (CountFreeMemory 0x43E8E0 reads pool i from 0x828154 + 4i, else 0x82802C + 4i)
+// [checked 0x43E8E0..0x43E905].
+int TotalFree() {
+  int sum = 0;
+  for (int i = 0; i < 16; ++i)
+    if (Var<void*>(0x828154 + 4 * i) || Var<void*>(0x82802C + 4 * i)) sum += CountFreeMemory(i);
+  return sum;
+}
+
 void __cdecl PackWalkDetour(int mode) {
+  if (mode == 1 && !g_held.empty()) {
+    // A new load (FE or race state 4) starts and the old race's cars are gone, so the game's own count for these packs
+    // is 0 here: dropping our reference now leaves memory exactly as the game would have it, and measures what holding
+    // them cost (the pass below loads them again, as it always does).
+    int total = 0;
+    for (const std::string& n : g_held) {
+      const int before = TotalFree();
+      oUnload(n.c_str(), 0, 0);
+      const int freed = TotalFree() - before;
+      total += freed;
+      U2LOG("composite: held %s cost %d bytes (freed on release)", n.c_str(), freed);
+    }
+    U2LOG("composite: %zu held part packs released before the load; they cost %d KB in all", g_held.size(),
+          total / 1024);
+    g_held.clear();
+  }
   oPackWalk(mode);
-  if (mode != 1) return;
-  // The next load has taken its own reference: drop ours (the cars that used them went with the old race).
-  for (const std::string& n : g_held) oUnload(n.c_str(), 0, 0);
-  if (!g_held.empty()) U2LOG("composite: %zu kept part packs handed back to the load", g_held.size());
-  g_held.clear();
-  g_chooseWanted = true;
+  if (mode == 1) g_chooseWanted = true;
 }
 
 void InstallPackHold() {
