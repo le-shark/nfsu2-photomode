@@ -44,9 +44,11 @@ constexpr uintptr_t kBuildWheels = 0x5923E0;
 struct Wheels {
   float x[4], y[4], z[4], r[4];
   float originHeight = 0.2f, wheelbase = 2.6f;
+  float cg[3] = {};  // CPI+0x00: the centre of gravity in car space; Car+0x60 = Car+0x50 + rotate(rows, cg) (0x5A2C60..)
 };
 bool ReadWheels(const uint8_t* cpi, Wheels* w) {
   if (!cpi) return false;
+  for (int k = 0; k < 3; ++k) w->cg[k] = reinterpret_cast<const float*>(cpi)[k];
   float h = 0;
   for (int i = 0; i < 4; ++i) {
     auto p = reinterpret_cast<const float*>(cpi + 0x10 + 0x30 * i);
@@ -101,7 +103,19 @@ auto RotSteer = Fn<void(__cdecl*)(float*, const float*, int)>(0x5BAE60);
 using RenderFn = void(__fastcall*)(void*, void*, void*, const void*, const float*, const float*, const float*,
                                    const float*, const float*, int, int, int, int, int);
 auto CarRender = Fn<RenderFn>(0x620AE0);
-auto RemoveLightPack = Fn<int(__cdecl*)(void*)>(0x48E3B0);  // cdecl(pack): null-checked unlink [checked]
+// The car's light pack. In GameState 6 Render unlinks the car's own pack CRI+0x1F88 from the dynamic light list
+// 0x835850 around its light context (remove 0x48E3B0 at 0x620FC3, add 0x48E380 at 0x62105A) [checked], so the pack must
+// be in the list: a race car's is built and linked by BuildCarLights 0x61B2E0 (thiscall(CRI; car) ret 4, called by the
+// race CRI maker 0x63A5A0 at 0x63A5F8), a menu car's never is ([game] 2026-11-06: Render's unlink crashed on the menu
+// car's unset links, write to 0 / EEEEEEEE at 0x48E3C0). The builder and the per-frame update UpdateCarLights 0x60F550
+// (thiscall(CRI; car) ret 4, 0x6317DC..0x6317DF) read from the car only +0x60 (position, 0x401890), +0x90 (forward row,
+// 0x4018B0), +0x554 (the CRI) and byte +0x93D (headlights on, 0x60F59F) [checked 0x61B2E0..0x61B458, 0x60F550..0x60F672];
+// our "light owner" is a zeroed Car-sized block with just those.
+auto BuildCarLights = Fn<void(__fastcall*)(void*, void*, void*)>(0x61B2E0);
+auto UpdateLights = Fn<void(__fastcall*)(void*, void*, void*)>(0x60F550);
+auto RemoveLightPack = Fn<int(__cdecl*)(void*)>(0x48E3B0);  // cdecl(pack) [checked]
+constexpr uintptr_t kLightList = 0x835850;  // head: +0 first, +4 last; a pack's links at +0 / +4 (0x48E380) [checked]
+constexpr size_t kLightPack = 0x1F88, kCarSize = 0x9E0, kHeadlightsOn = 0x93D;
 constexpr uintptr_t kRenderArg2 = 0x7F3F00, kRenderArg11 = 0x8A1C14, kRenderArg12 = 0x8A1C10;
 // The car pass: cdecl(eView*), plain ret (0x631992), called for the main view (0x5CB32A) and once more (0x5CAE6E); it
 // queues every Car's strips, the flush 0x5CF420 draws them later [checked].
@@ -153,6 +167,8 @@ struct Spawn {
   DWORD loadMs = 0;
   int freeBefore = 0;
   Wheels wheels;
+  uint8_t* owner = nullptr;  // the light owner (kCarSize, zeroed; BuildCarLights)
+  bool lightsLinked = false;
   // Draw buffers, alive until the queue flush (Render may keep pointers to them).
   alignas(16) float pos[4];
   alignas(16) float body[16];
@@ -222,14 +238,46 @@ bool Compute(const Car& c, float t, Pose* out, Wheels* wOut = nullptr) {
   return Compute(c, w, t, out);
 }
 
+// The light owner follows the drawn pose; the headlights are on when the player's are (Car+0x93D).
+void UpdateLightOwner(Spawn& sp, const Pose& p) {
+  if (!sp.owner) return;
+  const float* cg = sp.wheels.cg;
+  const Vec3 c = p.pos + p.rows[0] * cg[0] + p.rows[1] * cg[1] + p.rows[2] * cg[2];
+  auto pos = reinterpret_cast<float*>(sp.owner + 0x60);
+  pos[0] = c.x, pos[1] = c.y, pos[2] = c.z;
+  auto rows = reinterpret_cast<float*>(sp.owner + 0x90);
+  for (int r = 0; r < 3; ++r) rows[r * 4] = p.rows[r].x, rows[r * 4 + 1] = p.rows[r].y, rows[r * 4 + 2] = p.rows[r].z;
+  rows[15] = 1;
+  if (uint8_t* player = PlayerCar()) sp.owner[kHeadlightsOn] = player[kHeadlightsOn];
+}
+
+// Takes a pack out of the dynamic light list only if it is in it (the list may have been rebuilt meanwhile).
+void UnlinkLights(Spawn& sp) {
+  if (!sp.lightsLinked || !sp.fe) return;
+  sp.lightsLinked = false;
+  auto cri = At<uint8_t*>(sp.fe, kFeCri);
+  if (!cri) return;
+  uint8_t* pack = cri + kLightPack;
+  const auto head = reinterpret_cast<uint8_t*>(kLightList);
+  int n = 0;
+  for (auto p = *reinterpret_cast<uint8_t**>(head); p && p != head && n < 4096; p = *reinterpret_cast<uint8_t**>(p), ++n)
+    if (p == pack) {
+      RemoveLightPack(pack);
+      return;
+    }
+  U2LOG("composite: light pack %p was not in the light list any more", pack);
+}
+
 void FreeSpawn(Car& c) {
   Spawn* sp = c.spawn;
   if (!sp) return;
   if (sp->fe) {
+    UnlinkLights(*sp);  // before the CarRenderInfo that holds the pack goes
     if (At<void*>(sp->fe, kFeCri)) FECar_ReInit(sp->fe, nullptr, nullptr);  // deletes the CarRenderInfo (0x63A687)
     FECar_dtor(sp->fe, nullptr);
     GameFree(sp->fe);
   }
+  if (sp->owner) GameFree(sp->owner);
   if (sp->handle) Loader_Unload(kLoader, nullptr, sp->handle);
   if (sp->ride) _aligned_free(sp->ride);
   sp->~Spawn();
@@ -310,6 +358,19 @@ void FinishLoad(Car& c) {
     sp.why = "no render info";
     return;
   }
+  if (!sp.owner) sp.owner = static_cast<uint8_t*>(GameMalloc(kCarSize));
+  if (!sp.owner) {
+    sp.state = SpawnState::Failed;
+    sp.why = "out of memory";
+    return;
+  }
+  std::memset(sp.owner, 0, kCarSize);
+  At<void*>(sp.owner, kCri) = At<void*>(sp.fe, kFeCri);
+  Pose p0;
+  Compute(c, sp.wheels, 0, &p0);
+  UpdateLightOwner(sp, p0);
+  BuildCarLights(At<void*>(sp.fe, kFeCri), nullptr, sp.owner);  // builds the pack and links it, as 0x63A5A0
+  sp.lightsLinked = true;
   sp.state = SpawnState::Ready;
   c.car = sp.fe;
   const int freeA = CountFreeMemory(kCarPool), used = sp.freeBefore - freeA;
@@ -358,20 +419,12 @@ void __cdecl CarPassDetour(void* view) {
     }
     sp.body[12] = sp.body[13] = sp.body[14] = 0, sp.body[15] = 1;  // row 3 of a race car's body matrix ([game] log)
     BuildWheels(sp, p.travel, p.steerRad);
-    // In GameState 6 Render unlinks the car's own light pack CRI+0x1F88 from the dynamic light list 0x835850 around its
-    // light context (remove 0x48E3B0 at 0x620FC3, add 0x48E380 at 0x62105A) [checked]. A race car's pack is built and
-    // linked by 0x61B2E0 (0x63A5F8); a menu car's never is, so its null links crashed the remove ([game] 2026-11-06:
-    // write to 0 at 0x48E3C0). An unlinked pack is self-linked for the call (the remove is then a no-op) and taken out
-    // of the list again after it (the add appends it unconditionally).
-    auto pack = static_cast<uint8_t*>(cri) + 0x1F88;
-    const bool unlinked = !At<void*>(pack, 0) && !At<void*>(pack, 4);
-    if (unlinked) At<void*>(pack, 0) = At<void*>(pack, 4) = pack;
+    // The car's own lights (its "Car Lights" pack, CRI+0x1F88: the headlamps that light the road and other cars) follow
+    // the pose, as the car pass does for every Car right before Render (0x60F550 at 0x6317DF) [checked].
+    UpdateLightOwner(sp, p);
+    UpdateLights(cri, nullptr, sp.owner);
     CarRender(cri, nullptr, view, reinterpret_cast<const void*>(kRenderArg2), sp.pos, sp.body, &sp.spinSteer[0][0],
               &sp.steer[0][0], &sp.spinSteer[0][0], 0, 0, 0, Var<int>(kRenderArg11), Var<int>(kRenderArg12));
-    if (unlinked) {
-      if (At<void*>(pack, 0) != pack) RemoveLightPack(pack);  // the add put it into the list
-      At<void*>(pack, 0) = At<void*>(pack, 4) = nullptr;
-    }
     if (!g_loggedDraw) {
       g_loggedDraw = true;
       U2LOG("composite: first draw of %s (view %p) at (%.1f %.1f %.1f)", c.name.c_str(), view, p.pos.x, p.pos.y, p.pos.z);
@@ -495,6 +548,7 @@ void CycleModel(int dir) {
   const int model = sp.model + dir;
   // Drop the old car (its render info, then the ride) and load the next one into the same slot.
   if (sp.fe) {
+    UnlinkLights(sp);
     if (At<void*>(sp.fe, kFeCri)) FECar_ReInit(sp.fe, nullptr, nullptr);
     FECar_dtor(sp.fe, nullptr);
     GameFree(sp.fe);
