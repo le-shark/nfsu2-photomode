@@ -200,8 +200,31 @@ bool Add(const Vec3& at, float yawDeg, std::string* why) {
   const int flags = At<int>(info, 0x0C), ls = At<int>(info, 0x80), le = At<int>(info, 0x84);
   const float t = (flags & 0x40) && le > ls ? (ls + le) * 0.5f / 15.f : 1.f;
   Slot<SetTimeFn>(e, 5)(e, nullptr, t);
-  s.people.push_back(e);
   uint8_t* node = At<uint8_t*>(e, 0xC);
+  // The crowd clips carry the person's position in the pelvis bone (EndingNis04: "crowd runs up to car"), so the
+  // body can stand metres from the origin we gave ([game] 2026-11-07: "not exactly where aimed but well off
+  // sometimes"; the log had origin = aim point every time). Move the origin by the pelvis's ground offset so the
+  // body stands where aimed, then pose again (it re-grounds). Pelvis = bone 1: 0x431280 thiscall(e; bone, float* out)
+  // ret 8 gives its world position, as Init's ground snap uses it (0x437EC9); SetLocalMatrix 0x40EFE0
+  // thiscall(node; m) ret 4 [checked].
+  auto BonePos = Fn<void(__fastcall*)(void*, void*, int, float*)>(0x431280);
+  auto SetLocal = Fn<void(__fastcall*)(void*, void*, const float*)>(0x40EFE0);
+  alignas(16) float p[4] = {};
+  BonePos(e, nullptr, 1, p);
+  const float dx = p[0] - at.x, dy = p[1] - at.y;
+  if (dx * dx + dy * dy > 0.05f * 0.05f) {
+    alignas(16) float local[16];
+    std::memcpy(local, node + 0x50, sizeof local);
+    local[12] -= dx;
+    local[13] -= dy;
+    SetLocal(node, nullptr, local);
+    Slot<SetTimeFn>(e, 5)(e, nullptr, t);
+    alignas(16) float q[4] = {};
+    BonePos(e, nullptr, 1, q);
+    U2LOG("crowd: pelvis was %.2f m off the aim point (%.2f, %.2f); after the move %.2f m", std::sqrt(dx * dx + dy * dy),
+          dx, dy, std::sqrt((q[0] - at.x) * (q[0] - at.x) + (q[1] - at.y) * (q[1] - at.y)));
+  }
+  s.people.push_back(e);
   const float* w = reinterpret_cast<const float*>(node + 0x10);
   U2LOG("crowd: person %zu = record %X (flags %X, t %.2f s) at (%.1f %.1f %.1f) yaw %.0f: node %p model %p anim %p "
         "palette %p grounded %d bonemap %d world (%.1f %.1f %.1f)",
