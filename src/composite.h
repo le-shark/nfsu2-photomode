@@ -54,6 +54,7 @@ Car* AddSpawned(const Vec3& at, float headingDeg, int model);
 // The selected spawned car takes the next / previous model of the list (reloads).
 void CycleModel(int dir);
 int ModelCount();
+std::string ModelName(int model);  // the model list's entry `model` (wrapped), e.g. "My Eclipse"
 void RemoveSelected();
 // Every spawned car (photo mode closing: they are drawn only while it is open, and never outlive the race).
 void RemoveSpawned();

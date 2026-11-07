@@ -154,6 +154,7 @@ std::vector<Model> ListModels() {
 }
 
 int g_maxLoadBytes = 0;
+std::vector<Model> g_modelCache;  // ModelName's copy of ListModels
 
 // ---- the part packs a car's aftermarket parts come from (research docs/research/2026-11-06-composite-wheels.md) -------
 // A CarRenderInfo resolves each part's model by name hash when it is built and keeps 0 when the solid is not in memory
@@ -805,6 +806,7 @@ void SyncWorld() {
     if (!s.cars.empty()) U2LOG("composite: new world, %zu staged cars forgotten", s.cars.size());
     Forget();
     s.world = w;
+    g_modelCache.clear();  // the profile's cars may have changed in the front end
   }
 }
 
@@ -954,7 +956,8 @@ Car* AddSpawned(const Vec3& at, float headingDeg, int model) {
   c.spawn->skin = skin;
   c.at = at;
   c.headingDeg = WrapDeg(headingDeg);
-  c.name = "car";
+  c.speedKmh = 0;  // Composition places parked cars (prototype 2026-11-07); Speed in its move mode
+  c.name = ModelName(model);
   s.cars.push_back(c);
   s.selected = Count() - 1;
   U2LOG("composite: spawned car %d (model %d, skin %d) at (%.1f %.1f %.1f) heading %.0f", s.selected + 1, model, skin,
@@ -980,11 +983,20 @@ void CycleModel(int dir) {
   sp.handle = 0;
   c->car = nullptr;
   sp.model = model;
+  c->name = ModelName(model);
   sp.state = SpawnState::Waiting;
   sp.why.clear();
 }
 
 int ModelCount() { return static_cast<int>(ListModels().size()); }
+
+// The menu asks every frame: the list is walked once per world (SyncWorld clears it) or when empty.
+std::string ModelName(int model) {
+  if (g_modelCache.empty()) g_modelCache = ListModels();
+  const int n = static_cast<int>(g_modelCache.size());
+  if (!n) return "car";
+  return g_modelCache[((model % n) + n) % n].name;
+}
 
 void RemoveSpawned() {
   for (size_t i = s.cars.size(); i-- > 0;) {

@@ -68,8 +68,14 @@ enum class Scene { None, Race, Garage };
 // User 2026-10-22: Take Picture is the last row, Drive above it (MenuRow skips Drive when [PhotoMode] Drive = 0).
 // User 2026-10-31 (release): Wheel Angle, Rain Drops and Sound Effects, after Grid. Racer tags are key T only.
 // User 2026-11-04: Rain Drops and World Sound left the menu: keys R and M only, as T.
+// User 2026-11-07 (Composition, from the interface prototype tools/photomode_ui): Composition between Drive and Take
+// Picture opens its own screen: Add Car, Select Car; Select Car's Enter opens move mode with the car's own rows.
 enum Row { RowCamera, RowFocal, RowRoll, RowTarget, RowFocusMode, RowFocus, RowAperture, RowShutter, RowFollow, RowResolution,
-           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowDrive, RowTake, RowCount };
+           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowDrive, RowComposition, RowTake, RowCount,
+           // The Composition screens' rows (never in the main list; RowCount itself means "no row")
+           RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarSpeed, RowCarSteer, RowCarHeading, RowCarRemove, RowEnd };
+// Which screen the menu shows (SwitchMenu): the main list, Composition, or a car's move mode.
+enum class MenuScreen { Main, Composition, Move };
 
 constexpr float kMinFocusM = 0.3f, kMaxFocusM = 500;
 constexpr float kZoomRepeatFirst = 0.35f, kZoomRepeat = 0.12f;  // pad X / Y held
@@ -161,7 +167,10 @@ struct PhotoMode {
   // Composite mode (feasibility, 2026-11-06; composite.h): the exposure time the staged cars are drawn at (0 outside a
   // shutter capture), set in Tick before the frame renders.
   float compositeT = 0;
-  int spawnModel = 0;  // the model list entry the next spawned car (B) starts with
+  int spawnModel = 0;  // the model list entry the next Add Car starts with (the last one placed)
+  MenuScreen menuScreen = MenuScreen::Main;
+  bool placing = false;  // Add Car: the selected car follows the aim point until Enter places it (Esc removes it)
+  int menuReopen = 0;    // frames in which a failed Open is retried (SwitchMenu closed it to rebuild the rows)
   Mat4 viewProj{};              // view 1's, without the sample jitter (ProjDetour), for the tags
   bool viewProjValid = false;
   float particleCarry = 0;      // shutter exposures: particle time not stepped yet (ParticleStepDetour)
@@ -910,7 +919,7 @@ std::vector<int> RowsFor(Scene s) {
   std::vector<int> rows;
   for (int r = 0; r < RowCount; ++r) {
     if (r == RowDrive && !DriveAllowed(s)) continue;
-    if (s == Scene::Garage && (r == RowShutter || r == RowFollow || r == RowWheel)) continue;
+    if (s == Scene::Garage && (r == RowShutter || r == RowFollow || r == RowWheel || r == RowComposition)) continue;
     rows.push_back(r);
   }
   return rows;
@@ -954,6 +963,9 @@ void LogFrontEndCars() {
 void Enter(Scene scene) {
   g->scene = scene;
   composite::SyncWorld();
+  g->menuScreen = MenuScreen::Main;
+  g->placing = false;
+  g->menuReopen = 0;
   g->rows = RowsFor(scene);
   menu::SetRowCount(static_cast<int>(g->rows.size()));
   LoadWatermarks();
@@ -1299,11 +1311,188 @@ void EndCapture() {
   g->state = State::Active;
 }
 
+// ---- Composition (user 2026-11-07; the flow of the interface prototype, tools/photomode_ui) ----------------------------
+// Add Car is a button: Enter puts a car of the player's at the aim point (the ground under the screen centre), where it
+// follows the camera; the row is then the model selector (Left / Right), and the next Enter places it (Esc removes it).
+// Select Car (off with no cars) chooses a placed car; its Enter opens move mode: WASD move the car along the ground
+// relative to the view, Q / E turn it, the mouse stays the camera; its rows are Model, Speed, Steer, Heading, Remove Car.
+bool AimGround(Vec3* at);
+constexpr const char* kFooterComp = "Del - Remove Car    Esc - Back";
+constexpr const char* kFooterPlacing = "Enter - Place Car    Esc - Cancel";
+constexpr const char* kFooterMove = "WASD - Move    Q/E - Rotate    Esc - Done";
+
+const char* FooterText() {
+  switch (g->menuScreen) {
+    case MenuScreen::Composition: return g->placing ? kFooterPlacing : kFooterComp;
+    case MenuScreen::Move: return kFooterMove;
+    default: return g->padHint ? kFooterPad : kFooterKeys;
+  }
+}
+
+std::vector<int> RowsForScreen() {
+  switch (g->menuScreen) {
+    case MenuScreen::Composition: return {RowAddCar, RowSelectCar};
+    case MenuScreen::Move: return {RowCarModel, RowCarSpeed, RowCarSteer, RowCarHeading, RowCarRemove};
+    default: return RowsFor(g->scene);
+  }
+}
+
+// The package's rows are built when it opens (u2sdk optmenu), so another screen, or Add Car turning into a selector,
+// closes it and opens it again with the new rows: Tick's Open runs next frame, retried a few frames while the old package
+// goes. The cursor starts on cursorRow.
+void SwitchMenu(MenuScreen s, int cursorRow) {
+  g->menuScreen = s;
+  g->rows = RowsForScreen();
+  int idx = 0;
+  for (size_t i = 0; i < g->rows.size(); ++i)
+    if (g->rows[i] == cursorRow) idx = static_cast<int>(i);
+  menu::Close();
+  menu::SetRowCount(static_cast<int>(g->rows.size()));
+  menu::SetInitialRow(idx);
+  menu::SetFooter(FooterText());
+  g->menuReopen = 30;
+  g_feKeyArmed[0] = g_feKeyArmed[1] = false;  // the Enter / Esc that switched must not also press a row of the new screen
+}
+
+composite::Car* ChosenCar() {
+  composite::Car* c = composite::SelectedCar();
+  return c && c->kind == composite::Kind::Spawned ? c : nullptr;
+}
+int SpawnedCount() {
+  int n = 0;
+  for (int i = 0; i < composite::Count(); ++i) n += composite::Get(i)->kind == composite::Kind::Spawned;
+  return n;
+}
+// A spawned car's menu car is freed on a model change or removal: nothing may keep the old pointer.
+void ForgetCarPointer(const composite::Car* c) {
+  if (!c || !c->car) return;
+  if (g->target == c->car) g->target = nullptr;
+  if (g->rangeCar == c->car) g->rangeCar = nullptr;
+}
+// "MX-5", or "MX-5 2" when there is more than one
+std::string CarLabel(const composite::Car* c) {
+  if (!c) return "";
+  int same = 0, mine = 0;
+  for (int i = 0; i < composite::Count(); ++i) {
+    const composite::Car* o = composite::Get(i);
+    if (o->kind != composite::Kind::Spawned || o->name != c->name) continue;
+    ++same;
+    if (o == c) mine = same;
+  }
+  return same > 1 ? c->name + " " + std::to_string(mine) : c->name;
+}
+
+void StartPlacing() {
+  Vec3 at;
+  if (!AimGround(&at)) {
+    Toast("Aim at the ground to place a car");
+    return;
+  }
+  // Side on to the camera, driving to the right of the frame.
+  const CamPose cam = RigPose();
+  const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
+  if (!composite::AddSpawned(at, heading, g->spawnModel)) {
+    Toast("No more cars (7 at most)");
+    return;
+  }
+  g->placing = true;
+  RestartPreview();
+  SwitchMenu(MenuScreen::Composition, RowAddCar);
+}
+
+void FollowAim() {  // per frame while placing
+  composite::Car* c = ChosenCar();
+  if (!c) {
+    g->placing = false;
+    return;
+  }
+  Vec3 at;
+  if (AimGround(&at) && Length(at - c->at) > 0.005f) {
+    c->at = at;
+    RestartPreview();
+  }
+}
+
+void FinishPlacing(bool keep) {
+  composite::Car* c = ChosenCar();
+  g->placing = false;
+  if (!keep && c) {
+    ForgetCarPointer(c);
+    composite::RemoveSelected();
+  } else if (c) {
+    Toast(CarLabel(c) + " placed");
+  }
+  RestartPreview();
+  SwitchMenu(MenuScreen::Composition, RowAddCar);
+}
+
+void RemoveChosen() {
+  composite::Car* c = ChosenCar();
+  if (!c) return;
+  const std::string name = CarLabel(c);
+  ForgetCarPointer(c);
+  composite::RemoveSelected();
+  // The selection moves to another spawned car, if any
+  if (!ChosenCar())
+    for (int i = 0; i < composite::Count(); ++i)
+      if (composite::Get(i)->kind == composite::Kind::Spawned) composite::Select(i);
+  Toast(name + " removed");
+  RestartPreview();
+  SwitchMenu(MenuScreen::Composition, SpawnedCount() ? RowSelectCar : RowAddCar);
+}
+
+void SelectNextCar(int dir) {
+  const int n = composite::Count();
+  for (int k = 1, i = composite::Selected(); k <= n; ++k) {
+    const int j = ((i + dir * k) % n + n) % n;
+    if (composite::Get(j)->kind == composite::Kind::Spawned) {
+      composite::Select(j);
+      return;
+    }
+  }
+}
+
+// Move mode: WASD along the ground, relative to where the camera looks; Q / E turn (Shift faster, Ctrl slower).
+void MoveChosen(float dt) {
+  composite::Car* c = ChosenCar();
+  if (!c) return;
+  Input& in = g->input;
+  auto key = [&](int vk) { return in.KeyDown(vk) ? 1.f : 0.f; };
+  const float mul = in.KeyDown(VK_SHIFT) ? 4.f : in.KeyDown(VK_CONTROL) ? 0.25f : 1.f;
+  const float fwd = key('W') - key('S'), side = key('D') - key('A'), turn = key('Q') - key('E');
+  if (!fwd && !side && !turn) return;
+  const CamPose cam = RigPose();
+  Vec3 f = Normalize(Vec3{cam.fwd.x, cam.fwd.y, 0});
+  if (Length(f) < 0.5f) f = {std::cos(c->headingDeg * kDegToRad), std::sin(c->headingDeg * kDegToRad), 0};
+  const Vec3 r{f.y, -f.x, 0};  // right of the view, on the ground
+  constexpr float kSpeed = 4, kTurnDeg = 60;  // m/s, deg/s
+  Vec3 p = c->at + (f * fwd + r * side) * (kSpeed * mul * dt);
+  float d;  // keep it on the ground (Compute fits the wheels to it from here)
+  if (WorldRayHit(p + Vec3{0, 0, 3}, {0, 0, -1}, 10, &d)) p.z = p.z + 3 - d;
+  c->at = p;
+  c->headingDeg = composite::WrapDeg(c->headingDeg + turn * kTurnDeg * mul * dt);
+  RestartPreview();
+}
+
 // ---- menu -----------------------------------------------------------------------------------
 // Menu rows are read-only while the shutter is open: the exposure uses the settings it started with.
 void Adjust(int row, int dir) {
   if (g->state != State::Active) return;
+  const bool fine = g->input.KeyDown(VK_CONTROL);
+  composite::Car* car = ChosenCar();
   switch (row) {
+    case RowAddCar:  // the model selector while placing
+    case RowCarModel:
+      if (!car || (row == RowAddCar && !g->placing)) break;
+      ForgetCarPointer(car);
+      composite::CycleModel(dir);
+      g->spawnModel += dir;
+      RestartPreview();
+      break;
+    case RowSelectCar: SelectNextCar(dir); break;
+    case RowCarSpeed: if (car) car->speedKmh = Clamp(car->speedKmh + dir * (fine ? 1.f : 10.f), 0.f, 350.f), RestartPreview(); break;
+    case RowCarSteer: if (car) car->steerDeg = Clamp(car->steerDeg + dir * (fine ? 0.1f : 1.f), -40.f, 40.f), RestartPreview(); break;
+    case RowCarHeading: if (car) car->headingDeg = composite::WrapDeg(car->headingDeg + dir * (fine ? 1.f : 5.f)), RestartPreview(); break;
     case RowTarget: CycleTarget(dir); break;
     case RowCamera:
       g->rig.SetMode(g->rig.mode == RigMode::Orbit ? RigMode::Free : RigMode::Orbit, g->anchor);
@@ -1353,9 +1542,13 @@ void Adjust(int row, int dir) {
   }
 }
 
-bool IsActionRow(int row) { return row == RowTake || row == RowDrive; }
+bool IsActionRow(int row) {
+  return row == RowTake || row == RowDrive || row == RowComposition || row == RowCarRemove ||
+         (row == RowAddCar && !g->placing);
+}
 // The focus distance is shown live in every mode but only editable in Manual (native disabled row: grey, skipped).
 bool IsRowEnabled(int row) {
+  if (row == RowSelectCar) return SpawnedCount() > 0 && !g->placing;
   if (row == RowFocus) return g->focusMode == FocusMode::Manual;
   if (row == RowWatermarkPos) return g->watermark != 0;
   if (row == RowCrop) return g->aspect != 0;
@@ -1366,6 +1559,13 @@ void Activate(int row) {
   if (g->state != State::Active) return;
   if (row == RowTake) StartCapture();
   else if (row == RowDrive) StartDrive();
+  else if (row == RowComposition) SwitchMenu(MenuScreen::Composition, RowAddCar);
+  else if (row == RowAddCar) g->placing ? FinishPlacing(true) : StartPlacing();
+  else if (row == RowSelectCar) {
+    if (ChosenCar()) SwitchMenu(MenuScreen::Move, RowCarModel);
+  } else if (row == RowCarRemove) RemoveChosen();
+  else if (row >= RowAddCar) {
+  }  // the car's value rows: Left / Right only
   else if (row == RowWheel) {  // Enter: back to the car's own angle
     if (auto* w = FindWheel(TargetCar())) {
       g->wheels.erase(g->wheels.begin() + (w - g->wheels.data()));
@@ -1380,7 +1580,9 @@ std::string RowLabel(int row) {
                                         "Focus Mode", "Focus",        "Aperture", "Shutter Speed",
                                         "Shutter Follow", "Resolution", "Aspect Ratio", "Crop to Ratio", "Grid", "Wheel Angle",
                                         "Watermark", "Watermark Pos.",
-                                        "Drive", "Take Picture"};
+                                        "Drive", "Composition", "Take Picture"};
+  static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model", "Speed", "Steer", "Heading", "Remove Car"};
+  if (row >= RowAddCar && row < RowEnd) return comp[row - RowAddCar];
   return row >= 0 && row < RowCount ? names[row] : "";
 }
 
@@ -1415,7 +1617,18 @@ std::string RowValue(int row) {
       break;
     case RowWatermark: return g->watermark < static_cast<int>(g->wm.size()) ? g->wm[g->watermark].name : "None";
     case RowWatermarkPos: return watermark::CornerName(g->wmCorner);
+    case RowAddCar: return g->placing ? CarLabel(ChosenCar()) : "";
+    case RowSelectCar: return g->placing ? "" : CarLabel(ChosenCar());
+    case RowCarModel: return CarLabel(ChosenCar());
     default: break;
+  }
+  if (const composite::Car* c = ChosenCar()) {
+    // The degree sign is in the menu font (ConduitMdITC_TT21i, glyph 0xB0; tools/photomode_ui)
+    if (row == RowCarSpeed) std::snprintf(b, sizeof b, "%.0f km/h", c->speedKmh);
+    else if (row == RowCarSteer)
+      std::fabs(c->steerDeg) < 0.05f ? std::snprintf(b, sizeof b, "Straight")
+                                     : std::snprintf(b, sizeof b, "%.1f\xB0 %s", std::fabs(c->steerDeg), c->steerDeg > 0 ? "Left" : "Right");
+    else if (row == RowCarHeading) std::snprintf(b, sizeof b, "%.0f\xB0", c->headingDeg < 0 ? c->headingDeg + 360 : c->headingDeg);
   }
   return b;
 }
@@ -1435,12 +1648,31 @@ std::string StatusText() {
     std::snprintf(b, sizeof b, "Capturing %d%%", static_cast<int>(g->capture.Progress() * 100));
     return b;
   }
-  return g->toastTime > 0 ? g->toast : std::string();
+  if (g->toastTime > 0) return g->toast;
+  if (g->menuScreen != MenuScreen::Main)
+    if (const composite::Car* c = ChosenCar()) {
+      const std::string st = composite::StateText(*c);  // "loading", "failed: ..."; empty when drawn
+      if (!st.empty()) return CarLabel(c) + " " + st;
+    }
+  return g->menuScreen == MenuScreen::Move ? "Move mode" : std::string();
 }
 
+std::string TitleText() {
+  switch (g->menuScreen) {
+    case MenuScreen::Composition: return "Composition";
+    case MenuScreen::Move: return ChosenCar() ? CarLabel(ChosenCar()) : "Composition";
+    default: return "Photo Mode";
+  }
+}
+
+// Esc: move mode -> Composition -> the main list -> closed; while placing it removes the car being placed.
 void MenuBack() {
   if (g->state == State::Capturing) g->capture.Abort("cancelled");
-  else if (g->backGuard <= 0) Exit("menu back", true);
+  else if (g->backGuard > 0) return;
+  else if (g->menuScreen == MenuScreen::Move) SwitchMenu(MenuScreen::Composition, RowSelectCar);
+  else if (g->menuScreen == MenuScreen::Composition && g->placing) FinishPlacing(false);
+  else if (g->menuScreen == MenuScreen::Composition) SwitchMenu(MenuScreen::Main, RowComposition);
+  else Exit("menu back", true);
 }
 
 // ---- per-frame ------------------------------------------------------------------------------
@@ -1477,11 +1709,7 @@ void HandleDriveControls() {
   UpdateRig(ri, 0);
 }
 
-// ---- composite mode (feasibility build, 2026-11-06; composite.h) ------------------------------------------------------
-// Keys only for this test: B a new car of the player's where the camera aims (M / Shift+M its model), N borrow a race car
-// there, P move the selected one there, O select the next,
-// Delete remove it, , / . heading (5 deg, Ctrl 1), U / J speed (10 km/h, Ctrl 1), K / L steer left / right (1 deg,
-// Ctrl 0.1). The selected car becomes the Focus Target.
+// ---- Composition keys (the menu does the rest: Add Car, Select Car, move mode) ---------------------------------------
 // Where the view's centre ray meets the static world, else 15 m ahead on the ground under that point.
 bool AimGround(Vec3* at) {
   const CamPose cam = RigPose();
@@ -1499,45 +1727,11 @@ bool AimGround(Vec3* at) {
   return true;
 }
 
-void CompositeToast() {
-  const composite::Car* c = composite::SelectedCar();
-  if (!c) {
-    Toast(composite::Count() ? "No extra car selected" : "No extra cars");
-    return;
-  }
-  char b[160];
-  const std::string st = composite::StateText(*c);
-  std::snprintf(b, sizeof b, "%d/%d %s%s%s: %.0f km/h, steer %.1f %s, heading %.0f", composite::Selected() + 1,
-                composite::Count(), c->name.c_str(), st.empty() ? "" : " ", st.c_str(), c->speedKmh,
-                std::fabs(c->steerDeg), c->steerDeg > 0 ? "L" : c->steerDeg < 0 ? "R" : "", c->headingDeg);
-  Toast(b, 4);
-}
-
-void HandleCompositeKeys() {
+void HandleCompositeKeys(float dt) {
   Input& in = g->input;
-  const bool fine = in.KeyDown(VK_CONTROL);
-  bool changed = false;
-  if (in.KeyPressed('B')) {  // a new car of the player's (My Cars, Career, then the stock cars)
-    Vec3 at;
-    if (!AimGround(&at)) Toast("Aim at the ground to place a car");
-    else {
-      const CamPose cam = RigPose();
-      const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
-      if (!composite::AddSpawned(at, heading, g->spawnModel)) Toast("No more cars (7 at most)");
-      else changed = true;
-    }
-  }
-  if (in.KeyPressed('M') && g->cfg.driveKey != 'M') {  // the selected spawned car's model: next (Shift: previous)
-    if (composite::Car* sc = composite::SelectedCar(); sc && sc->kind == composite::Kind::Spawned) {
-      const int dir = in.KeyDown(VK_SHIFT) ? -1 : 1;
-      // Its menu car is freed and a new one made: nothing may keep the old pointer.
-      if (sc->car && g->target == sc->car) g->target = nullptr;
-      if (sc->car && g->rangeCar == sc->car) g->rangeCar = nullptr;
-      composite::CycleModel(dir);
-      g->spawnModel = sc->spawn ? g->spawnModel + dir : g->spawnModel;
-      changed = true;
-    }
-  }
+  if (g->menuScreen == MenuScreen::Move) MoveChosen(dt);
+  // Delete: the chosen car, on the Composition screen and in move mode (not while one is being placed)
+  if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main && ChosenCar()) RemoveChosen();
   // V, not G: NFSU2 Extra Options binds G to its headlight toggle (Off / Low / High, its INI [Hotkeys] Headlights = 71)
   // and reads it while photo mode is open ([game] 2026-11-07: each crowd spawn stepped the car's headlight halos).
   if (in.KeyPressed('V')) {  // crowd spike: a spectator where the camera aims (Shift: remove the last one)
@@ -1562,50 +1756,6 @@ void HandleCompositeKeys() {
       }
     }
   }
-  if (in.KeyPressed('N')) {
-    Vec3 at;
-    if (!AimGround(&at)) Toast("Aim at the ground to place a car");
-    else {
-      const CamPose cam = RigPose();
-      // Side on, driving to the right of the frame (the classic panning shot).
-      const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
-      if (!composite::Add(at, heading)) Toast("No more cars to borrow");
-      else changed = true;
-    }
-  }
-  composite::Car* c = composite::SelectedCar();
-  if (in.KeyPressed('O') && composite::Count()) {
-    composite::Select(composite::Selected() + 1);
-    c = composite::SelectedCar();
-    changed = true;
-  }
-  if (c && in.KeyPressed('P')) {
-    if (Vec3 at; AimGround(&at)) c->at = at, changed = true;
-    else Toast("Aim at the ground to move the car");
-  }
-  if (c && in.KeyPressed(VK_DELETE)) {
-    if (g->target == c->car) g->target = nullptr;
-    if (g->rangeCar == c->car) g->rangeCar = nullptr;
-    composite::RemoveSelected();
-    c = composite::SelectedCar();
-    changed = true;
-  }
-  if (c) {
-    const float dh = fine ? 1.f : 5.f, dv = fine ? 1.f : 10.f, ds = fine ? 0.1f : 1.f;
-    if (in.KeyPressed(VK_OEM_COMMA)) c->headingDeg = composite::WrapDeg(c->headingDeg + dh), changed = true;
-    if (in.KeyPressed(VK_OEM_PERIOD)) c->headingDeg = composite::WrapDeg(c->headingDeg - dh), changed = true;
-    if (in.KeyPressed('U')) c->speedKmh = Clamp(c->speedKmh + dv, 0.f, 350.f), changed = true;
-    if (in.KeyPressed('J')) c->speedKmh = Clamp(c->speedKmh - dv, 0.f, 350.f), changed = true;
-    if (in.KeyPressed('K')) c->steerDeg = Clamp(c->steerDeg + ds, -40.f, 40.f), changed = true;
-    if (in.KeyPressed('L')) c->steerDeg = Clamp(c->steerDeg - ds, -40.f, 40.f), changed = true;
-  }
-  if (!changed) return;
-  if (c && c->car) {
-    g->target = c->car;
-    UpdateAnchor();
-  }
-  RestartPreview();
-  CompositeToast();
 }
 
 void HandleControls(float dt) {
@@ -1624,7 +1774,7 @@ void HandleControls(float dt) {
   if (in.KeyPressed('T') && !InGarage()) g->racerTags = !g->racerTags;  // racers only
   // The garage has no rain; a DriveKey set to R stays the Drive key.
   if (in.KeyPressed('R') && !InGarage() && g->cfg.driveKey != 'R') ToggleRain();
-  if (!InGarage()) HandleCompositeKeys();
+  if (!InGarage()) HandleCompositeKeys(dt);
   if (DriveAllowed(g->scene) && (in.KeyPressed(g->cfg.driveKey) || in.PadPressed(PadBack))) {
     StartDrive();
     return;
@@ -1650,13 +1800,16 @@ void HandleControls(float dt) {
   RigInput ri;
   auto key = [&](int vk) { return in.KeyDown(vk) ? 1.f : 0.f; };
   auto button = [&](uint16_t b) { return in.PadDown(b) ? 1.f : 0.f; };
-  ri.moveForward = key('W') - key('S') + pad.ly;
-  ri.moveRight = key('D') - key('A') + pad.lx;
-  ri.moveUp = key('E') - key('Q') + pad.rt - pad.lt;
+  // In move mode WASD / Q E move the car (MoveChosen); the camera keeps the mouse and the pad.
+  const float keys = g->menuScreen == MenuScreen::Move ? 0.f : 1.f;
+  ri.moveForward = (key('W') - key('S')) * keys + pad.ly;
+  ri.moveRight = (key('D') - key('A')) * keys + pad.lx;
+  ri.moveUp = (key('E') - key('Q')) * keys + pad.rt - pad.lt;
   ri.speedMul = (in.KeyDown(VK_SHIFT) || in.PadDown(PadLS)) ? 4.f : ((in.KeyDown(VK_CONTROL) || in.PadDown(PadRS)) ? 0.25f : 1.f);
   Look(&ri, pad.rx * g->cfg.stickLookSpeed * dt, pad.ry * g->cfg.stickLookSpeed * dt);
   ri.rollDeg = (key('C') - key('Z') + button(PadRB) - button(PadLB)) * g->cfg.rollSpeed * dt;
   UpdateRig(ri, dt);
+  if (g->placing) FollowAim();  // after the camera moved: the car stays under the screen centre
 }
 
 void LogPostExit(float dt) {
@@ -1690,7 +1843,7 @@ void UpdateFooterHint() {
   if (hint == g->padHint) return;
   g->padHint = hint;
   U2LOG("footer hint: %s (key %d wheel %d mouse %.0f)", hint ? "pad" : "keyboard", key, in.Wheel(), mouse);
-  menu::SetFooter(hint ? kFooterPad : kFooterKeys);
+  menu::SetFooter(FooterText());
 }
 
 void Tick() {
@@ -1847,16 +2000,23 @@ void Tick() {
   if (!InGarage()) composite::Tick();  // spawned cars' loads
   composite::SetDrawState(g->state != State::Off && !InGarage(), g->compositeT);
   if (!menu::Open()) {
+    // SwitchMenu closed it to rebuild the rows: the old package may take a frame or two to go.
+    if (g->menuReopen > 0) {
+      if (--g->menuReopen == 0) U2LOG("menu: did not reopen after a screen change");
+      g->lastDt = dt > 0 ? dt : g->lastDt;
+      return;
+    }
     Exit("menu unavailable");
     return;
   }
+  g->menuReopen = 0;
   const bool wasHidden = menu::IsHidden();
   menu::SetHidden((g->uiHidden && g->state == State::Active) || g->driving);
   if (wasHidden && !menu::IsHidden()) feng::RedrawAll();  // our menu's changes while hidden (FeRenderDetour)
   // Esc / pad B cancel a capture here (HandleFrame); reaching the menu as Back they also faded every row out for good
   // (user 2026-10-22: only the grey Focus row was left), so the menu takes no input meanwhile.
   menu::SetInputBlocked(g->state == State::Capturing || g->backGuard > 0);
-  menu::Update("Photo Mode", StatusText());
+  menu::Update(TitleText(), StatusText());
   if (g->racerTags && !InGarage()) UpdateTags();
   g->lastDt = dt > 0 ? dt : g->lastDt;
 }
