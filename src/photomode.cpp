@@ -1328,9 +1328,8 @@ void EndCapture() {
 // ---- Composition (user 2026-11-07; the flow of the interface prototype, tools/photomode_ui) ----------------------------
 // Add Car is a button: Enter puts a car of the player's at the aim point (the ground under the screen centre), where it
 // follows the camera; the row is then the model selector (Left / Right), and the next Enter places it (Esc removes it).
-// Select Car (off with no cars) chooses a placed car; its Enter opens move mode: WASD move the car along the ground
-// relative to the view, Q / E turn it, the mouse stays the camera; its rows are Model, Move, Speed, Steer, Heading,
-// Remove Car. Move (user 2026-11-07) makes the car see-through and follow the aim point again, as Add Car does; Enter
+// Select Car (off with no cars) chooses a placed car; its Enter opens the car's screen, where WASD / Q E stay the free
+// camera (user 2026-11-08: no key moving of the car); its rows are Model, Move, Speed, Steer, Heading, Remove Car. Move (user 2026-11-07) makes the car see-through and follow the aim point again, as Add Car does; Enter
 // places it, Esc puts it back. The chosen car carries a racer tag (key T) while Select Car has the cursor and in move
 // mode (UpdateTags).
 bool AimGround(Vec3* at);
@@ -1338,7 +1337,7 @@ int CursorRow();
 constexpr const char* kFooterAdd = "Enter - Add Car    Esc - Back";
 constexpr const char* kFooterSelect = "Enter - Select    Esc - Back";
 constexpr const char* kFooterPlacing = "Enter - Place Car    Esc - Cancel";
-constexpr const char* kFooterMove = "WASD - Move    Q/E - Rotate    Esc - Done";
+constexpr const char* kFooterMove = "Esc - Back";
 
 const char* FooterText() {
   switch (g->menuScreen) {
@@ -1511,28 +1510,6 @@ void SelectNextCar(int dir) {
       return;
     }
   }
-}
-
-// Move mode: WASD along the ground, relative to where the camera looks; Q / E turn (Shift faster, Ctrl slower).
-void MoveChosen(float dt) {
-  composite::Car* c = ChosenCar();
-  if (!c) return;
-  Input& in = g->input;
-  auto key = [&](int vk) { return in.KeyDown(vk) ? 1.f : 0.f; };
-  const float mul = in.KeyDown(VK_SHIFT) ? 4.f : in.KeyDown(VK_CONTROL) ? 0.25f : 1.f;
-  const float fwd = key('W') - key('S'), side = key('D') - key('A'), turn = key('Q') - key('E');
-  if (!fwd && !side && !turn) return;
-  const CamPose cam = RigPose();
-  Vec3 f = Normalize(Vec3{cam.fwd.x, cam.fwd.y, 0});
-  if (Length(f) < 0.5f) f = {std::cos(c->headingDeg * kDegToRad), std::sin(c->headingDeg * kDegToRad), 0};
-  const Vec3 r{f.y, -f.x, 0};  // right of the view, on the ground
-  constexpr float kSpeed = 4, kTurnDeg = 60;  // m/s, deg/s
-  Vec3 p = c->at + (f * fwd + r * side) * (kSpeed * mul * dt);
-  float d;  // keep it on the ground (Compute fits the wheels to it from here)
-  if (WorldRayHit(p + Vec3{0, 0, 3}, {0, 0, -1}, 10, &d)) p.z = p.z + 3 - d;
-  c->at = p;
-  c->headingDeg = composite::WrapDeg(c->headingDeg + turn * kTurnDeg * mul * dt);
-  RestartPreview();
 }
 
 // ---- menu -----------------------------------------------------------------------------------
@@ -1792,9 +1769,8 @@ bool AimGround(Vec3* at) {
   return true;
 }
 
-void HandleCompositeKeys(float dt) {
+void HandleCompositeKeys(float) {
   Input& in = g->input;
-  if (g->menuScreen == MenuScreen::Move && !g->placing) MoveChosen(dt);
   // Delete: the chosen car, on the Composition screen and in move mode (not while one is being placed)
   if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main && ChosenCar()) RemoveChosen();
   // V, not G: NFSU2 Extra Options binds G to its headlight toggle (Off / Low / High, its INI [Hotkeys] Headlights = 71)
@@ -1869,12 +1845,9 @@ void HandleControls(float dt) {
   RigInput ri;
   auto key = [&](int vk) { return in.KeyDown(vk) ? 1.f : 0.f; };
   auto button = [&](uint16_t b) { return in.PadDown(b) ? 1.f : 0.f; };
-  // In move mode WASD / Q E move the car (MoveChosen); the camera keeps the mouse and the pad.
-  // While Move has the car following the aim point, WASD / Q E are the free camera again, as with Add Car (user 2026-11-08).
-  const float keys = g->menuScreen == MenuScreen::Move && !g->placing ? 0.f : 1.f;
-  ri.moveForward = (key('W') - key('S')) * keys + pad.ly;
-  ri.moveRight = (key('D') - key('A')) * keys + pad.lx;
-  ri.moveUp = (key('E') - key('Q')) * keys + pad.rt - pad.lt;
+  ri.moveForward = key('W') - key('S') + pad.ly;
+  ri.moveRight = key('D') - key('A') + pad.lx;
+  ri.moveUp = key('E') - key('Q') + pad.rt - pad.lt;
   ri.speedMul = (in.KeyDown(VK_SHIFT) || in.PadDown(PadLS)) ? 4.f : ((in.KeyDown(VK_CONTROL) || in.PadDown(PadRS)) ? 0.25f : 1.f);
   Look(&ri, pad.rx * g->cfg.stickLookSpeed * dt, pad.ry * g->cfg.stickLookSpeed * dt);
   ri.rollDeg = (key('C') - key('Z') + button(PadRB) - button(PadLB)) * g->cfg.rollSpeed * dt;
