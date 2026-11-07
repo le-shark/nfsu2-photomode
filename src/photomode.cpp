@@ -1870,7 +1870,8 @@ void HandleControls(float dt) {
   auto key = [&](int vk) { return in.KeyDown(vk) ? 1.f : 0.f; };
   auto button = [&](uint16_t b) { return in.PadDown(b) ? 1.f : 0.f; };
   // In move mode WASD / Q E move the car (MoveChosen); the camera keeps the mouse and the pad.
-  const float keys = g->menuScreen == MenuScreen::Move ? 0.f : 1.f;
+  // While Move has the car following the aim point, WASD / Q E are the free camera again, as with Add Car (user 2026-11-08).
+  const float keys = g->menuScreen == MenuScreen::Move && !g->placing ? 0.f : 1.f;
   ri.moveForward = (key('W') - key('S')) * keys + pad.ly;
   ri.moveRight = (key('D') - key('A')) * keys + pad.lx;
   ri.moveUp = (key('E') - key('Q')) * keys + pad.rt - pad.lt;
