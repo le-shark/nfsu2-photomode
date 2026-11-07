@@ -34,6 +34,7 @@ struct Car {
   float spin0[4] = {};  // the wheels' spin angles at t = 0 (radians)
   Spawn* spawn = nullptr;
   std::string name;     // a spawned car's model name
+  bool ghost = false;   // drawn see-through (Composition's car being placed): its own pass after the car flush
 };
 
 // The world the list belongs to: a new race or free roam forgets it (spawned cars are torn down).

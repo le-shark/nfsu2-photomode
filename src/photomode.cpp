@@ -170,7 +170,8 @@ struct PhotoMode {
   int spawnModel = 0;  // the model list entry the next Add Car starts with (the last one placed)
   MenuScreen menuScreen = MenuScreen::Main;
   bool placing = false;  // Add Car: the selected car follows the aim point until Enter places it (Esc removes it)
-  int menuReopen = 0;    // frames in which a failed Open is retried (SwitchMenu closed it to rebuild the rows)
+  int menuReopen = 0;    // frames in which a failed Open is retried (unused since SwitchMenu keeps the menu open)
+  RigMode modeBeforeComposition = RigMode::Orbit;  // Camera Mode to give back when Composition is left
   Mat4 viewProj{};              // view 1's, without the sample jitter (ProjDetour), for the tags
   bool viewProjValid = false;
   float particleCarry = 0;      // shutter exposures: particle time not stepped yet (ParticleStepDetour)
@@ -908,8 +909,11 @@ void SyncFeSelectCancel() {
   for (int k = 0; k < 2; ++k) {
     const bool down = g->input.KeyDown(keys[k]);
     if (!down) g_feKeyArmed[k] = true;
+    // Esc on the Composition screens is ours (HandleControls): as the FE's Back it would also start the package's fade-out
+    // of every row (verified-in-binary.md "PAD_BACK fades the whole UI_PauseOptions screen"), and the menu stays open.
+    const bool ours = k == 1 && g->menuScreen != MenuScreen::Main;
     for (int i = 4 + k * 2; i < 6 + k * 2; ++i)
-      Var<uint32_t>(FeEntry(i) + 4) = down && g_feKeyArmed[k] ? g_feMasks[i] : 0;
+      Var<uint32_t>(FeEntry(i) + 4) = down && g_feKeyArmed[k] && !ours ? g_feMasks[i] : 0;
   }
 }
 
@@ -1156,6 +1160,11 @@ void Exit(const char* why, bool byPlayer = false) {
   if (g->state == State::Off) return;
   const bool backToPause = byPlayer && g->fromPause && IsInGame();
   g->fromPause = false;
+  // Composition's free camera: the Camera Mode from before it, also for the view kept for the next opening (SaveView)
+  if (g->menuScreen != MenuScreen::Main && g->rig.mode != g->modeBeforeComposition)
+    g->rig.SetMode(g->modeBeforeComposition, g->anchor);
+  g->menuScreen = MenuScreen::Main;
+  g->placing = false;
   if (g->driving) {  // the freeze is set below either way
     g->driving = false;
     RestoreDriveKeys();
@@ -1337,20 +1346,28 @@ std::vector<int> RowsForScreen() {
   }
 }
 
-// The package's rows are built when it opens (u2sdk optmenu), so another screen, or Add Car turning into a selector,
-// closes it and opens it again with the new rows: Tick's Open runs next frame, retried a few frames while the old package
-// goes. The cursor starts on cursorRow.
+// Another screen, or Add Car turning into a selector and back: the open menu takes the new rows at once (u2sdk optmenu
+// SetRows, Callbacks::dynamicRows). User 2026-11-07: closing and reopening the package for it gave the game's load
+// hitch on every change, and a grey Select Car could hold the cursor. The cursor goes to cursorRow.
+// Composition always uses the free camera (user 2026-11-07); the main list gets the previous mode back.
 void SwitchMenu(MenuScreen s, int cursorRow) {
+  if (s != MenuScreen::Main && g->menuScreen == MenuScreen::Main) {
+    g->modeBeforeComposition = g->rig.mode;
+    if (g->rig.mode != RigMode::Free) {
+      g->rig.SetMode(RigMode::Free, g->anchor);
+      g->rangeCar = nullptr;
+    }
+  } else if (s == MenuScreen::Main && g->menuScreen != MenuScreen::Main && g->rig.mode != g->modeBeforeComposition) {
+    g->rig.SetMode(g->modeBeforeComposition, g->anchor);
+    g->rangeCar = nullptr;
+  }
   g->menuScreen = s;
   g->rows = RowsForScreen();
   int idx = 0;
   for (size_t i = 0; i < g->rows.size(); ++i)
     if (g->rows[i] == cursorRow) idx = static_cast<int>(i);
-  menu::Close();
-  menu::SetRowCount(static_cast<int>(g->rows.size()));
-  menu::SetInitialRow(idx);
+  menu::SetRows(static_cast<int>(g->rows.size()), idx);
   menu::SetFooter(FooterText());
-  g->menuReopen = 30;
   g_feKeyArmed[0] = g_feKeyArmed[1] = false;  // the Enter / Esc that switched must not also press a row of the new screen
 }
 
@@ -1391,10 +1408,12 @@ void StartPlacing() {
   // Side on to the camera, driving to the right of the frame.
   const CamPose cam = RigPose();
   const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
-  if (!composite::AddSpawned(at, heading, g->spawnModel)) {
+  composite::Car* car = composite::AddSpawned(at, heading, g->spawnModel);
+  if (!car) {
     Toast("No more cars (7 at most)");
     return;
   }
+  car->ghost = true;  // see-through until placed (composite.cpp: drawn in its own pass)
   g->placing = true;
   RestartPreview();
   SwitchMenu(MenuScreen::Composition, RowAddCar);
@@ -1420,6 +1439,7 @@ void FinishPlacing(bool keep) {
     ForgetCarPointer(c);
     composite::RemoveSelected();
   } else if (c) {
+    c->ghost = false;
     Toast(CarLabel(c) + " placed");
   }
   RestartPreview();
@@ -1768,6 +1788,10 @@ void HandleControls(float dt) {
   // 2026-11-02, swapped); Start does not also pause: the block byte stays set for 3 frames after closing (optmenu Close).
   if (g->backGuard <= 0 && (in.KeyPressed(g->cfg.hotkey) || in.PadPressed(PadStart))) {
     Exit("user", true);
+    return;
+  }
+  if (g->menuScreen != MenuScreen::Main && in.KeyPressed(VK_ESCAPE) && g->backGuard <= 0) {
+    MenuBack();  // one step back (SyncFeSelectCancel keeps this Esc from the FE)
     return;
   }
   if (in.KeyPressed('H') || in.PadPressed(PadB)) g->uiHidden = !g->uiHidden;
@@ -2360,6 +2384,7 @@ bool Install() {
   menu::Callbacks cb{static_cast<int>(g->rows.size()), &MenuLabel, &MenuValue, &MenuAdjust, &MenuActivate, &MenuBack,
                      &MenuIsAction, &MenuIsEnabled, g->padHint ? kFooterPad : kFooterKeys};
   cb.modal = true;
+  cb.dynamicRows = true;  // Composition's screens inside the open menu (SwitchMenu)
   if (!menu::Install(cb, g->cfg.menuLayout, g->cfg.verbose)) return false;
   if (!hook::EnableAll()) {
     hook::DisableAll();

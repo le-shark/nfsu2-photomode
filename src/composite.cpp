@@ -3,6 +3,7 @@
 #include "composite.h"
 
 #include <windows.h>
+#include <d3d9.h>
 #include <malloc.h>
 
 #include <cmath>
@@ -740,12 +741,14 @@ void RenderSpawned(Spawn& sp, void* view, const float* body, int a8, int a9, int
   At<void*>(cri, 0) = nullptr;
 }
 
+void* g_lastCarView = nullptr;  // the car pass's view: the main one is the last before the flush at 0x5CB3F8
 void __cdecl CarPassDetour(void* view) {
   oCarPass(view);
+  g_lastCarView = view;
   if (!Active()) return;
   PrepareFrame();
   for (Car& c : s.cars) {
-    if (!Drawable(c)) continue;
+    if (!Drawable(c) || c.ghost) continue;  // the ghost draws in its own pass (GhostFlushDetour)
     Spawn& sp = *c.spawn;
     RenderSpawned(sp, view, reinterpret_cast<float*>(sp.standin + 0xD0), 0, 0, 0, Var<int>(kRenderArg11),
                   Var<int>(kRenderArg12));
@@ -769,7 +772,7 @@ void __cdecl ReflectionDetour(void* view) {
   if (!Active() || !Var<int>(0x8026CC) || !Var<int>(0x8026C8)) return;
   PrepareFrame();
   for (Car& c : s.cars) {
-    if (!Drawable(c)) continue;
+    if (!Drawable(c) || c.ghost) continue;  // no full-strength reflection of a see-through car
     Spawn& sp = *c.spawn;
     std::memcpy(g_mirror, sp.standin + 0xD0, sizeof g_mirror);
     g_mirror[8] = -g_mirror[8], g_mirror[9] = -g_mirror[9], g_mirror[10] = -g_mirror[10];
@@ -789,7 +792,7 @@ void __cdecl FlaresDetour(void* view, int type) {
   if (!Active() || !Var<int>(0x8026C8) || !Var<int>(0x7F3D40) || !Var<int>(0x870CE4)) return;
   PrepareFrame();
   for (Car& c : s.cars) {
-    if (!Drawable(c)) continue;
+    if (!Drawable(c) || c.ghost) continue;  // the flares would glare at full strength
     Spawn& sp = *c.spawn;
     uint8_t* cri = At<uint8_t*>(sp.fe, kFeCri);
     uint8_t* S = sp.standin;
@@ -797,6 +800,119 @@ void __cdecl FlaresDetour(void* view, int type) {
     CarFlares(cri, nullptr, view, reinterpret_cast<float*>(S + 0x50), reinterpret_cast<float*>(S + 0xD0), 0, type, 0);
     At<void*>(cri, 0) = nullptr;
   }
+}
+
+// ---- the ghost: Composition's car being placed, drawn see-through (research docs/research/2026-11-07-ghost-car-alpha.md)
+// The game has no per-car alpha: Render's arguments carry none, the strip queue entry has no blend field, the blend comes
+// from the texture bucket shared by every car. So the ghost draws in a private pass after the car flush:
+// - The car flush is 0x5CF420 (cdecl, no args, plain ret 0x5CF95B), called at 0x5CB3F8 (returns to 0x5CB3FD) [checked].
+//   Not a hook on the flush: NFSU2Daylight and NFSU2Career tell the car flush by its return address 0x5CB3FD (daylight
+//   effects.cpp FlushDetour), which an outer detour of ours would hide. The instruction after the call,
+//   `cmp dword [0x8654A4], 6` at 0x5CB3FD (83 3D A4 54 86 00 06) [checked], becomes `call AfterCarFlushThunk; nop; nop`:
+//   the thunk Renders the ghost twice, each followed by another flush that holds only its strips, then does the cmp.
+// - Round 1 writes depth only, round 2 blends with that depth (ZFUNC LESSEQUAL, the car effect's p0), so only the front
+//   surface shows at half strength.
+// - The flush's only DrawIndexedPrimitive is `call [eax+0x148]` at 0x5CF7C3 (FF 90 48 01 00 00), inside the pass loop
+//   whose index is esi (BeginPass 0x5CF788..0x5CF78A) [checked]; it becomes `call GhostDipThunk; nop`. IDI_CAR_FX p0
+//   draws colour (ColorWriteEnable 7), p1 the DOF depth into alpha (ColorWriteEnable 8, ZFUNC EQUAL) (verified-in-binary.md
+//   "IDI_CAR_FX structure"): the ghost draws p0 only.
+// - Its shadow strips are `call [edx+0x14C]` DrawPrimitiveUP at 0x5CF866 (FF 92 4C 01 00 00) [checked]: drawn once, in
+//   round 2, as a normal car's.
+// - Blend: BLENDFACTOR (D3DRS 0xC1, the game sets it at 0x5CBB57) 0x80808080, SRC BLENDFACTOR / DEST INVBLENDFACTOR.
+//   Restored after each draw from the material bind's own values ([0x86EAE0] enable, [0x86EAE4] src, [0x86EAE8] dest,
+//   0x5BCC09..0x5BCC20) [checked]: the device is a PUREDEVICE (no GetRenderState).
+constexpr uintptr_t kFlushQueue = 0x5CF420, kAfterCarFlush = 0x5CB3FD, kDipSite = 0x5CF7C3, kDpupSite = 0x5CF866;
+using FlushFn = void(__cdecl*)();
+const FlushFn Flush = reinterpret_cast<FlushFn>(kFlushQueue);  // through any mod's hook on it
+int g_ghostRound = 0;  // 0 off, 1 depth, 2 blended
+int g_ghostPass = 0;   // the flush loop's pass index at the draw (esi)
+
+HRESULT __stdcall GhostDip(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT base, UINT minIdx, UINT nv, UINT start, UINT pc) {
+  if (!g_ghostRound) return d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
+  if (g_ghostPass != 0) return S_OK;  // p1: the DOF depth in alpha, left as the world behind has it
+  HRESULT hr;
+  if (g_ghostRound == 1) {
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    hr = d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 7);
+    return hr;
+  }
+  d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+  d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+  d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVBLENDFACTOR);
+  d->SetRenderState(D3DRS_BLENDFACTOR, 0x80808080);
+  hr = d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
+  d->SetRenderState(D3DRS_ALPHABLENDENABLE, Var<int>(0x86EAE0));
+  d->SetRenderState(D3DRS_SRCBLEND, Var<int>(0x86EAE4));
+  d->SetRenderState(D3DRS_DESTBLEND, Var<int>(0x86EAE8));
+  d->SetRenderState(D3DRS_BLENDFACTOR, 0xFFFFFFFF);
+  return hr;
+}
+
+__declspec(naked) void GhostDipThunk() {
+  __asm {
+    mov g_ghostPass, esi
+    jmp GhostDip
+  }
+}
+
+HRESULT __stdcall GhostDpup(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT pc, const void* data, UINT stride) {
+  if (g_ghostRound == 1) return S_OK;  // the shadow once, in the blended round
+  return d->DrawPrimitiveUP(t, pc, data, stride);
+}
+
+void __cdecl GhostPass() {
+  if (!Active() || !g_lastCarView) return;
+  for (Car& c : s.cars) {
+    if (!Drawable(c) || !c.ghost) continue;
+    Spawn& sp = *c.spawn;
+    for (int round = 1; round <= 2; ++round) {
+      g_ghostRound = round;
+      RenderSpawned(sp, g_lastCarView, reinterpret_cast<float*>(sp.standin + 0xD0), 0, 0, 0, Var<int>(kRenderArg11),
+                    Var<int>(kRenderArg12));
+      Flush();
+    }
+    g_ghostRound = 0;
+  }
+}
+
+// Right after the car flush returned (0x5CB3FD): the x87 stack is empty there (just after a call); every register and
+// the flags are kept, then the replaced cmp runs so the jne at 0x5CB404 sees its flags.
+__declspec(naked) void AfterCarFlushThunk() {
+  __asm {
+    pushad
+    pushfd
+    call GhostPass
+    popfd
+    popad
+    cmp dword ptr ds:[0x8654A4], 6
+    ret
+  }
+}
+
+// `call [reg+off]` (6 bytes) -> `call to; nop`, only over the game's own bytes.
+bool PatchCall6(uintptr_t at, const char* expect, const void* to) {
+  if (!hook::EntryIs(at, expect, 6)) return false;
+  uint8_t b[6] = {0xE8, 0, 0, 0, 0, 0x90};
+  const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(to) - (at + 5));
+  std::memcpy(b + 1, &rel, 4);
+  mem::WriteBytes(at, b, sizeof b);
+  return true;
+}
+
+void InstallGhost() {
+  if (!hook::EntryIs(kAfterCarFlush, "\x83\x3D\xA4\x54\x86\x00\x06", 7) ||
+      !hook::EntryIs(kDipSite, "\xFF\x90\x48\x01\x00\x00", 6) || !hook::EntryIs(kDpupSite, "\xFF\x92\x4C\x01\x00\x00", 6)) {
+    U2LOG("composite: Render3D or the flush's draw calls are not the game's (another mod?); the car being placed is solid");
+    return;
+  }
+  PatchCall6(kDipSite, "\xFF\x90\x48\x01\x00\x00", reinterpret_cast<const void*>(&GhostDipThunk));
+  PatchCall6(kDpupSite, "\xFF\x92\x4C\x01\x00\x00", reinterpret_cast<const void*>(&GhostDpup));
+  uint8_t b[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
+  const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&AfterCarFlushThunk) - (kAfterCarFlush + 5));
+  std::memcpy(b + 1, &rel, 4);
+  mem::WriteBytes(kAfterCarFlush, b, sizeof b);
+  U2LOG("composite: ghost pass ready (after the car flush 0x5CB3FD; draws at 0x5CF7C3 / 0x5CF866)");
 }
 }  // namespace
 
@@ -1069,6 +1185,7 @@ bool InstallDraw() {
   if (hook::EntryIs(kFlares, "\x55\x8B\xEC\x83\xE4\xF0\x83\xEC\x34", 9))
     hook::Create(kFlares, &FlaresDetour, &oFlares, "flares (composite)");
   else U2LOG("composite: flares 0x61AE90 entry bytes differ (another mod?); no flares on spawned cars");
+  InstallGhost();  // optional: without it the car being placed is solid
   return true;
 }
 
