@@ -73,6 +73,10 @@ void MakeReal(Car* c);
 bool IsReal(const Car* c);
 // c->at / c->headingDeg from where the real car is now (it may have driven or been knocked away).
 void SyncPose(Car* c);
+// Keep Cars, photo mode closing: every real car shown and at rest where it is, with no speed to hold (user 2026-11-08:
+// kept cars should stand still after leaving); reopening gives them their Speed back (Tick), the world runs them again
+// on Drive or a photo.
+void ParkAll();
 // The real car to c->at / c->headingDeg, at rest (teleport).
 void PlaceReal(Car* c);
 // The real car turned by deltaDeg about its own centre, at rest; c->at / c->headingDeg follow.

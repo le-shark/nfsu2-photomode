@@ -1205,7 +1205,7 @@ void Exit(const char* why, bool byPlayer = false) {
     if (wasPlacingNew) composite::RemoveSelected();
     else c->at = g->placingFrom, c->headingDeg = g->placingFromHeading, c->ghost = false;
   }
-  if (g->keepCars && !InGarage()) composite::Tick();  // the kept real cars shown and driven as set (no Tick while closed)
+  if (g->keepCars && !InGarage() && IsInGame()) composite::ParkAll();  // kept cars stand still once photo mode is closed
   crowd::Clear();              // before the world runs again (an NIS must never load while ours is resident)
   mute::Set(false);
   SetFePadInput(true);
@@ -2125,6 +2125,15 @@ void UpdateTags() {
   const composite::Car* c = ChosenCar();
   const bool tagChosen = c && c->car && (g->menuScreen == MenuScreen::Move ||
                                         (g->menuScreen == MenuScreen::Composition && !g->placing && CursorRow() == RowSelectCar));
+  {  // when it shows and when not, once per change (user 2026-11-08: the chosen car's tag never showed)
+    static int last = -1;
+    const int now = tagChosen ? 1 : 0;
+    if (now != last) {
+      last = now;
+      U2LOG("tags: chosen car tag %s (car %p, screen %d, cursor row %d, placing %d)", now ? "on" : "off",
+            c ? static_cast<const void*>(c->car) : nullptr, static_cast<int>(g->menuScreen), CursorRow(), g->placing);
+    }
+  }
   if (tagChosen) {
     const CarPose car = PoseOf(c->car, c->at);
     const Vec3 p = car.pos + car.axis[2] * (car.boxMax.z + 0.4f);

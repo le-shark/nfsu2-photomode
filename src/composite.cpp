@@ -1217,6 +1217,16 @@ void SyncPose(Car* c) {
   if (c) SyncFromReal(*c);
 }
 
+void ParkAll() {
+  for (Car& c : s.cars) {
+    if (!HasReal(c)) continue;
+    realcar::SetShown(c.spawn->real, true);
+    realcar::SetDrive(c.spawn->real, 0, c.steerDeg);  // no pedals until photo mode sets its speed again
+    realcar::Turn(c.spawn->real, realcar::HeadingDeg(c.spawn->real));  // at rest where it is
+    SyncFromReal(c);
+  }
+}
+
 void PlaceReal(Car* c) {
   Pose p;
   if (!c || !HasReal(*c) || !Compute(*c, c->spawn->wheels, 0, &p)) return;
