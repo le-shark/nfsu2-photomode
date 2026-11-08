@@ -2134,27 +2134,33 @@ void UpdateTags() {
   }
   // Composition: the chosen car's name while Select Car has the cursor and in move mode (user 2026-11-07), green as a
   // chosen tag. Its menu car exists once loaded (null before).
-  const composite::Car* c = ChosenCar();
+  // Composition's cars (user 2026-11-08): every spawned car with T, like the racers; the selected one also without T
+  // while Select Car has the cursor and on its own screen, green as a chosen tag. A car exists once loaded (null before).
+  const composite::Car* chosen = ChosenCar();
   const bool tagChosen = ChosenTagWanted();
-  {  // when it shows and when not, once per change (user 2026-11-08: the chosen car's tag never showed)
+  {  // when it shows and when not, once per change
     static int last = -1;
     const int now = tagChosen ? 1 : 0;
     if (now != last) {
       last = now;
       U2LOG("tags: chosen car tag %s (car %p, screen %d, cursor row %d, placing %d)", now ? "on" : "off",
-            c ? static_cast<const void*>(c->car) : nullptr, static_cast<int>(g->menuScreen), CursorRow(), g->placing);
+            chosen ? static_cast<const void*>(chosen->car) : nullptr, static_cast<int>(g->menuScreen), CursorRow(),
+            g->placing);
     }
   }
-  if (tagChosen) {
+  for (int k = 0; k < composite::Count(); ++k) {
+    const composite::Car* c = composite::Get(k);
+    if (c->kind != composite::Kind::Spawned || !c->car) continue;
+    const bool isChosen = c == chosen && tagChosen;
+    if (!isChosen && (!g->racerTags || c->ghost)) continue;
     const CarPose car = PoseOf(c->car, c->at);
     const Vec3 p = car.pos + car.axis[2] * (car.boxMax.z + 0.4f);
     const Mat4& m = g->viewProj;
     const float cw = p.x * m.m[0][3] + p.y * m.m[1][3] + p.z * m.m[2][3] + m.m[3][3];
-    if (cw > 0.01f) {
-      const float cx = (p.x * m.m[0][0] + p.y * m.m[1][0] + p.z * m.m[2][0] + m.m[3][0]) / cw;
-      const float cy = (p.x * m.m[0][1] + p.y * m.m[1][1] + p.z * m.m[2][1] + m.m[3][1]) / cw;
-      tags::Show(CarLabel(c).c_str(), cx / Var<float>(kFeScaleX), -cy / Var<float>(kFeScaleY), true);
-    }
+    if (cw <= 0.01f) continue;
+    const float cx = (p.x * m.m[0][0] + p.y * m.m[1][0] + p.z * m.m[2][0] + m.m[3][0]) / cw;
+    const float cy = (p.x * m.m[0][1] + p.y * m.m[1][1] + p.z * m.m[2][1] + m.m[3][1]) / cw;
+    tags::Show(CarLabel(c).c_str(), cx / Var<float>(kFeScaleX), -cy / Var<float>(kFeScaleY), isChosen);
   }
   tags::End();
 }
