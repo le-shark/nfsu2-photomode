@@ -1719,6 +1719,26 @@ void SelectNextCar(int dir) {
 // Background: a magazine, in a race (the cut-out car is a World Car; the garage has FE cars), the mask pass installed.
 bool BackgroundAllowed() { return g->magazine != 0 && g->scene == Scene::Race && composite::MaskReady(); }
 
+// Diagnostic for "magazine makes things brighter" (2026-11-08): on each Magazine / Background change, whether the
+// background's car mask pass will run, the player car's draw gates it tests (Car+0x550, the main view's bit in
+// Car+0x5B4; composite.cpp MaskPass) and the dynamic light-pack list 0x835850 (head [0x835850], next = [node],
+// sentinel 0x835850; 0x48E550..0x48E5CB): its length and the player's pack (CRI+0x1F88) position, which every
+// Render of the car moves to the tail (0x620FC3 / 0x62105A).
+void LogMagazineDiag(const char* what) {
+  uint8_t* car = PlayerCar();
+  int count = 0, at = -1;
+  const uint8_t* cri = car ? *reinterpret_cast<uint8_t**>(car + 0x554) : nullptr;
+  const uint8_t* pack = cri ? cri + 0x1F88 : nullptr;
+  const auto head = reinterpret_cast<const uint8_t*>(0x835850);
+  for (const uint8_t* n = *reinterpret_cast<const uint8_t* const*>(head); n && n != head && count < 256;
+       n = *reinterpret_cast<const uint8_t* const*>(n), ++count)
+    if (n == pack) at = count;
+  U2LOG("magazine diag (%s): magazine %d, model %d, background %d -> car mask pass %s; player car %p active %d "
+        "view mask %08X; dynamic light packs %d, the player's at %d",
+        what, g->magazine, g->coverModel, g->coverBg, BackgroundAllowed() && g->coverBg ? "ON" : "off", car,
+        car ? car[0x550] : -1, car ? *reinterpret_cast<uint32_t*>(car + 0x5B4) : 0u, count, at);
+}
+
 // Magazine on: the shape and the marks are the cover's (user 2026-11-08); the rows keep their values for Off.
 bool GreyedByMagazine(int row) {
   return magazine::GreyedByMagazine(g->magazine, row == RowAspect || row == RowCrop || row == RowWatermark ||
@@ -1816,6 +1836,7 @@ void Adjust(int row, int dir) {
             if (g->coverBg > g->magazines.BackgroundCount(i)) g->coverBg = 0;
             g->bgOverlay.Free();
             g->magOverlay.Free();  // its texture is keyed by the image's address, which a new cover may reuse
+            LogMagazineDiag("Magazine");
             break;
           }
       break;
@@ -1830,6 +1851,7 @@ void Adjust(int row, int dir) {
         g->coverBg = Wrap(g->coverBg + dir, g->magazines.BackgroundCount(g->magazine) + 1);
         g->bgOverlay.Free();
         RestartPreview();  // the background is drawn into each sample (DrawBackdrop), so the mean holds the old one
+        LogMagazineDiag("Background");
       }
       break;
     default: break;
@@ -2567,7 +2589,11 @@ void __cdecl Render3DDetour() {
     g->resetBeforeSample = false;
   }
   // Background: the player's car into the stencil after the car flush (composite.h); none in the probe frame above.
-  const bool backdrop = BackgroundAllowed() || (g->state == State::Capturing && g->capture.Params().coverBg);
+  // Only with a background chosen (2026-11-08 investigation "magazine makes things brighter": it ran for every chosen
+  // magazine, Background Off too, rendering the player's car a second time each frame, which also moves its light pack
+  // to the tail of the dynamic light list 0x835850: Render unlinks / re-appends it at 0x620FC3 / 0x62105A).
+  const bool backdrop = g->state == State::Capturing ? g->capture.Params().coverBg != 0
+                                                     : BackgroundAllowed() && g->coverBg != 0;
   composite::SetMaskCar(backdrop ? PlayerCar() : nullptr);
   struct MaskOff {
     ~MaskOff() { composite::SetMaskCar(nullptr); }
