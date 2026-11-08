@@ -1355,6 +1355,8 @@ constexpr const char* kFooterAdd = "Enter - Add Car    Esc - Back";
 constexpr const char* kFooterSelect = "Enter - Select    Esc - Back";
 constexpr const char* kFooterPlacing = "Enter - Place Car    Esc - Cancel";
 constexpr const char* kFooterBack = "Esc - Back";
+constexpr const char* kFooterCar = "Q/E - Rotate    Esc - Back";
+constexpr const char* kFooterSpeed = "Enter - Your Speed    Q/E - Rotate    Esc - Back";
 
 const char* FooterText() {
   switch (g->menuScreen) {
@@ -1363,7 +1365,8 @@ const char* FooterText() {
              : CursorRow() == RowSelectCar ? kFooterSelect
              : CursorRow() == RowKeepCars  ? kFooterBack
                                            : kFooterAdd;
-    case MenuScreen::Move: return g->placing ? kFooterPlacing : kFooterBack;
+    case MenuScreen::Move:
+      return g->placing ? kFooterPlacing : CursorRow() == RowCarSpeed ? kFooterSpeed : kFooterCar;
     default: return g->padHint ? kFooterPad : kFooterKeys;
   }
 }
@@ -1509,6 +1512,23 @@ void FinishPlacing(bool keep) {
   SwitchMenu(MenuScreen::Composition, RowAddCar);
 }
 
+// Enter on Speed (user 2026-11-08): the player car's speed now, the length of its velocity Car+0x70 (the rigid body's,
+// research composite-solid-cars; Car+0x42C, the scalar speed, logged beside it).
+void MatchPlayerSpeed() {
+  composite::Car* c = ChosenCar();
+  uint8_t* player = PlayerCar();
+  if (!c || !player) return;
+  const float* v = reinterpret_cast<const float*>(player + 0x70);
+  const float ms = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  c->speedKmh = Clamp(std::round(ms * 3.6f), 0.f, 350.f);
+  U2LOG("composite: speed matched to the player's %.1f km/h (Car+0x42C %.1f km/h)", ms * 3.6f,
+        *reinterpret_cast<const float*>(player + 0x42C) * 3.6f);
+  char b[48];
+  std::snprintf(b, sizeof b, "Speed %.0f km/h (yours)", c->speedKmh);
+  Toast(b);
+  RestartPreview();
+}
+
 void RemoveChosen() {
   composite::Car* c = ChosenCar();
   if (!c) return;
@@ -1633,6 +1653,7 @@ void Activate(int row) {
     if (ChosenCar()) SwitchMenu(MenuScreen::Move, RowCarModel);
   } else if (row == RowCarRemove) RemoveChosen();
   else if (row == RowCarMove) g->placing ? FinishPlacing(true) : StartMoving();
+  else if (row == RowCarSpeed) MatchPlayerSpeed();
   else if (row >= RowAddCar) {
   }  // the car's value rows: Left / Right only
   else if (row == RowWheel) {  // Enter: back to the car's own angle
@@ -1799,8 +1820,21 @@ bool AimGround(Vec3* at) {
   return true;
 }
 
-void HandleCompositeKeys(float) {
+void HandleCompositeKeys(float dt) {
   Input& in = g->input;
+  // The car's own screen: Q / E turn it where it stands (user 2026-11-08, as before the key moving was dropped; WASD stay
+  // the camera), 60 deg/s, Shift x4, Ctrl x0.25.
+  if (g->menuScreen == MenuScreen::Move && !g->placing)
+    if (composite::Car* car = ChosenCar()) {
+      const float turn = (in.KeyDown('Q') ? 1.f : 0.f) - (in.KeyDown('E') ? 1.f : 0.f);
+      if (turn != 0) {
+        const float mul = in.KeyDown(VK_SHIFT) ? 4.f : in.KeyDown(VK_CONTROL) ? 0.25f : 1.f;
+        const float d = turn * 60.f * mul * dt;
+        if (composite::IsReal(car)) composite::TurnReal(car, d);
+        else car->headingDeg = composite::WrapDeg(car->headingDeg + d);
+        RestartPreview();
+      }
+    }
   // Delete: the chosen car, on the Composition screen and in move mode (not while one is being placed)
   if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main && ChosenCar()) RemoveChosen();
   // V, not G: NFSU2 Extra Options binds G to its headlight toggle (Off / Low / High, its INI [Hotkeys] Headlights = 71)
@@ -1877,7 +1911,9 @@ void HandleControls(float dt) {
   auto button = [&](uint16_t b) { return in.PadDown(b) ? 1.f : 0.f; };
   ri.moveForward = key('W') - key('S') + pad.ly;
   ri.moveRight = key('D') - key('A') + pad.lx;
-  ri.moveUp = key('E') - key('Q') + pad.rt - pad.lt;
+  // Q / E turn the car on its own screen (HandleCompositeKeys), not the camera
+  const float upKeys = g->menuScreen == MenuScreen::Move && !g->placing ? 0.f : 1.f;
+  ri.moveUp = (key('E') - key('Q')) * upKeys + pad.rt - pad.lt;
   ri.speedMul = (in.KeyDown(VK_SHIFT) || in.PadDown(PadLS)) ? 4.f : ((in.KeyDown(VK_CONTROL) || in.PadDown(PadRS)) ? 0.25f : 1.f);
   Look(&ri, pad.rx * g->cfg.stickLookSpeed * dt, pad.ry * g->cfg.stickLookSpeed * dt);
   ri.rollDeg = (key('C') - key('Z') + button(PadRB) - button(PadLB)) * g->cfg.rollSpeed * dt;
