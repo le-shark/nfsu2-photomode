@@ -144,11 +144,14 @@ bool ToPhysics(RealCar& r) {
 // gears. Parked cars (speed 0) that never drove keep the controller's zero pedals, as a traffic car woken by a hit.
 void Drive(RealCar& r) {
   if (At<int>(r.car, kMode) != kModePhysics) return;
-  if (r.kmh <= 0 && !r.drove) return;
   uint8_t* ctrl = At<uint8_t*>(r.car, kCtrl);
   if (!ctrl) return;
-  const float target = r.kmh / 3.6f, v = At<float>(r.car, kSpeed), e = target - v;
+  // The steering always: a mode-3 car's mover draws its front wheels from the tyre state, which follows this word
+  // (0x5A2C2F / 0x5A5711 write Car+0x40E from it), so SetDrive's parked-car wheel write does not reach it. [game]
+  // 2026-11-08: a kept car woke into mode 3 at rest after photo mode closed, and Steer no longer turned its wheels.
   At<int16_t>(ctrl, kSteerWord) = static_cast<int16_t>(std::lround(r.steerDeg * 65536.f / 360.f));
+  if (r.kmh <= 0 && !r.drove) return;
+  const float target = r.kmh / 3.6f, v = At<float>(r.car, kSpeed), e = target - v;
   At<int>(ctrl, kGear) = -1;
   At<float>(ctrl, kHandbrake) = 0;
   if (target <= 0) {
