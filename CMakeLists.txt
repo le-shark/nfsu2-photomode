@@ -34,6 +34,7 @@ u2_add_script(photomode NFSU2PhotoMode
   src/accum.cpp
   src/supersample.cpp
   src/watermark.cpp
+  src/magazine.cpp
   src/grid.cpp
   src/overlay.cpp
   src/focusprobe.cpp

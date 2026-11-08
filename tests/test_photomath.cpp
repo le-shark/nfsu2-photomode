@@ -9,6 +9,7 @@
 #include "frame.h"
 #include "grid.h"
 #include "lens.h"
+#include "magazine.h"
 #include "rig.h"
 #include "sampling.h"
 #include "watermark.h"
@@ -648,4 +649,92 @@ TEST(CompositePlaneAndRows) {
   CHECK_NEAR(u2::Dot(c, rows[2]), 1, 1e-4);
   CHECK_NEAR(WrapDeg(190), -170, 1e-4);
   CHECK_NEAR(HeadingOf({0, 1, 0}), u2::kPi / 2, 1e-5);
+}
+
+// Magazine (magazine.h): the cover shape, the file layouts and the DXT3 decode, on hand-made data.
+TEST(MagazineCoverShape) {
+  frame::Rect f = frame::Fit(1920, 1080, frame::kMagazine);  // 335:430, pillars
+  CHECK(f.h == 1080 && f.w == 841 && f.x == 539 && f.y == 0);
+  f = frame::Fit(1080, 1920, frame::kMagazine);  // a tall screen: letterbox
+  CHECK(f.w == 1080 && f.h == 1386 && f.y == 267);
+  CHECK(std::string(frame::Name(frame::kMagazine)) == "Magazine");
+  std::vector<uint8_t> px(16 * 9 * 3, 0);
+  const frame::Rect c = frame::CropInPlace(px.data(), 16, 9, frame::kMagazine);
+  CHECK(c.h == 9 && c.w == 7);  // 9 * 335 / 430 = 7.01
+}
+
+TEST(MagazineGreysAspectAndWatermarkRows) {
+  CHECK(!magazine::GreyedByMagazine(0, true));
+  CHECK(magazine::GreyedByMagazine(3, true));
+  CHECK(!magazine::GreyedByMagazine(3, false));
+}
+
+TEST(MagazineParsesCoverRecords) {
+  using namespace magazine;
+  std::vector<uint8_t> d(kRecordsAt + kRecords * kRecordSize, 0);
+  auto put = [&](size_t o, uint32_t v) { std::memcpy(&d[o], &v, 4); };
+  // Record 2 (IT): two mastheads, two extras; record 5 (STF): one masthead twice, two extras; record 1 (EGT): no extras.
+  const size_t it = kRecordsAt + 2 * kRecordSize, stf = kRecordsAt + 5 * kRecordSize, egt = kRecordsAt + kRecordSize;
+  put(it + 4, StringHash("MAGAZINE_SETUP_IT"));
+  put(it + 0x10, 2), put(it + 0x18, 2), put(it + 0x30, 0x311FC842), put(it + 0x34, 0x311FC843);
+  put(it + 0x4C, 0x10675CE7), put(it + 0x50, 0x10675CE8);
+  put(stf + 4, StringHash("MAGAZINE_SETUP_STF"));
+  put(stf + 0x10, 2), put(stf + 0x18, 2), put(stf + 0x30, 0xECEA9A92), put(stf + 0x34, 0xECEA9A92);
+  put(stf + 0x4C, 0x3656B337), put(stf + 0x50, 0x3656B338);
+  put(egt + 4, StringHash("MAGAZINE_SETUP_EGT"));
+  put(egt + 0x10, 2), put(egt + 0x30, 0x53F231E5), put(egt + 0x34, 0x53F231E6);
+  put(kRecordsAt + 3 * kRecordSize + 4, 0x12345678);  // a wrong key: left out
+  const std::vector<Cover> c = ParseCovers(d.data(), d.size());
+  CHECK(c.size() == 6);
+  CHECK(c[0].record == 1 && c[0].mast == 0x53F231E5 && c[0].extra == 0);
+  CHECK(c[2].record == 2 && c[2].variant == 0 && c[2].extra == 0x10675CE7);
+  CHECK(c[3].variant == 1 && c[3].mast == 0x311FC843 && c[3].extra == 0x10675CE8);
+  CHECK(c[5].record == 5 && c[5].mast == 0xECEA9A92 && c[5].extra == 0x3656B338);
+  CHECK(StringHash("MAGAZINE_SETUP_CAE") == 0x601417C3u);  // enums.txt
+  CHECK(StringHash("CAE_MASTHEAD_01") == 0x03506E0Eu);     // the pack's index
+}
+
+TEST(MagazinePackIndex) {
+  using namespace magazine;
+  // 0xB3300000 { 0x33310003 { two entries } }
+  std::vector<uint8_t> d(8 + 8 + 2 * 0x18, 0);
+  auto put = [&](size_t o, uint32_t v) { std::memcpy(&d[o], &v, 4); };
+  put(0, 0xB3300000u), put(4, 8 + 2 * 0x18), put(8, 0x33310003u), put(12, 2 * 0x18);
+  put(16, 0xAA), put(20, 100), put(24, 50), put(28, 200);
+  put(16 + 0x18, 0xBB), put(20 + 0x18, 150);
+  const std::vector<PackEntry> e = ParsePackIndex(d.data(), d.size());
+  CHECK(e.size() == 2 && e[0].hash == 0xAA && e[0].offset == 100 && e[0].size == 50 && e[0].decodedSize == 200);
+  CHECK(e[1].hash == 0xBB && e[1].offset == 150);
+  put(4, 0xFFFF);  // a size past the end: nothing
+  CHECK(ParsePackIndex(d.data(), d.size()).empty());
+}
+
+TEST(MagazineDxt3AndCompose) {
+  using namespace magazine;
+  // One 4x4 block: alpha nibbles 0..15, colour 0 pure red, colour 1 pure blue, index i % 4 for texel i.
+  uint8_t b[16];
+  for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>((2 * i) | ((2 * i + 1) << 4));
+  const uint16_t red = 0xF800, blue = 0x001F;
+  std::memcpy(b + 8, &red, 2), std::memcpy(b + 10, &blue, 2);
+  uint32_t idx = 0;
+  for (int i = 0; i < 16; ++i) idx |= static_cast<uint32_t>(i % 4) << (2 * i);
+  std::memcpy(b + 12, &idx, 4);
+  uint8_t px[4 * 4 * 4];
+  DecodeDxt3(b, 4, 4, px);
+  CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 0);          // texel 0: red, alpha 0
+  CHECK(px[4] == 0 && px[6] == 255 && px[7] == 17);                      // texel 1: blue, alpha 1 * 17
+  CHECK(px[8] == 170 && px[10] == 85);                                   // texel 2: 2/3 red + 1/3 blue
+  CHECK(px[15 * 4 + 3] == 255 && px[15 * 4] == 85 && px[15 * 4 + 2] == 170);  // texel 15: index 3, alpha 15
+  // Compose: the cover's top-left corner, the extra over the masthead.
+  std::vector<uint8_t> mast(kTexSize * kTexSize * 4, 0), extra(kTexSize * kTexSize * 4, 0), out;
+  mast[0] = 200, mast[3] = 255;              // (0,0): opaque masthead
+  extra[0] = 10, extra[3] = 255;             // ... under an opaque extra
+  mast[(1 * kTexSize + 1) * 4 + 1] = 100, mast[(1 * kTexSize + 1) * 4 + 3] = 128;  // (1,1): half masthead only
+  mast[(kCoverH * kTexSize) * 4 + 3] = 255;  // row 430: outside the cover
+  ComposeCover(mast.data(), extra.data(), &out);
+  CHECK(out.size() == static_cast<size_t>(kCoverW) * kCoverH * 4);
+  CHECK(out[0] == 10 && out[3] == 255);
+  CHECK(out[(1 * kCoverW + 1) * 4 + 1] == 100 && out[(1 * kCoverW + 1) * 4 + 3] == 128);
+  ComposeCover(mast.data(), nullptr, &out);
+  CHECK(out[0] == 200);
 }

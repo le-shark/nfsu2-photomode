@@ -146,10 +146,13 @@ bool Overlay::Ensure(IDirect3DDevice9* dev, const Image* img) {
 }
 
 void Overlay::Draw(IDirect3DDevice9* dev, const Mark& m, Corner c, const Rect& area, int imageH, int offX, int offY) {
-  if (!dev || !m.image || !Ensure(dev, m.image.get())) return;
+  if (m.image) DrawRect(dev, m.image.get(), Place(m, area, imageH, c), offX, offY);
+}
+
+void Overlay::DrawRect(IDirect3DDevice9* dev, const Image* img, Rect r, int offX, int offY) {
+  if (!dev || !img || !Ensure(dev, img)) return;
   overlay::Scope scope(dev, state_, overlay::Kind::Textured);
   if (!scope.Ok()) return;
-  Rect r = Place(m, area, imageH, c);
   r.x -= offX;
   r.y -= offY;
   if (r.x + r.w <= 0 || r.y + r.h <= 0 || r.x >= scope.Width() || r.y >= scope.Height()) return;  // not in this part

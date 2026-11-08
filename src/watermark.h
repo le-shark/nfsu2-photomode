@@ -72,6 +72,9 @@ class Overlay {
   // Onto the backbuffer, which shows the part of an image imageH pixels high starting at (offX, offY) (the whole
   // screen normally; one quarter during a 2x resolve); area is the photo area in that image.
   void Draw(IDirect3DDevice9* dev, const Mark& m, Corner c, const Rect& area, int imageH, int offX, int offY);
+  // The whole image stretched over r (in the image's pixels; the backbuffer shows from (offX, offY)): the Magazine
+  // row's cover over the photo area.
+  void DrawRect(IDirect3DDevice9* dev, const Image* img, Rect r, int offX, int offY);
   void Free();  // before a device reset, and when photo mode closes
 
  private:

@@ -32,6 +32,7 @@
 #include "tags.h"
 #include "watermark.h"
 #include "watermark_res.h"
+#include "magazine_load.h"
 #include "settings.h"
 #include "u2sdk/optmenu.h"
 #include "u2sdk/crash.h"
@@ -66,18 +67,22 @@ enum class Scene { None, Race, Garage };
 // User 2026-10-19: Target is "Focus Target", above Focus Mode (it is also the orbit camera's car).
 // User 2026-10-20: Drive (beta request), the last row: the menu scrolls to it (12 rows, 11 slots; u2sdk optmenu).
 // User 2026-10-20: Watermark (default None) and Watermark Pos. (disabled while None), before Take Picture.
+// User 2026-11-08: Magazine (default Off) under Watermark Pos.: a game magazine / DVD cover over the photo, cropped to
+// its shape; Aspect Ratio, Crop to Ratio, Watermark and Watermark Pos. are grey meanwhile and keep their values.
 // User 2026-10-22: Take Picture is the last row, Drive above it (MenuRow skips Drive when [PhotoMode] Drive = 0).
 // User 2026-10-31 (release): Wheel Angle, Rain Drops and Sound Effects, after Grid. Racer tags are key T only.
 // User 2026-11-04: Rain Drops and World Sound left the menu: keys R and M only, as T.
 // User 2026-11-07 (Composition, from the interface prototype tools/photomode_ui): Composition between Drive and Take
 // Picture opens its own screen: Add Car, Select Car; Select Car's Enter opens move mode with the car's own rows.
 enum Row { RowCamera, RowFocal, RowRoll, RowTarget, RowFocusMode, RowFocus, RowAperture, RowShutter, RowFollow, RowResolution,
-           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowDrive, RowComposition, RowTake, RowCount,
+           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazine, RowDrive, RowComposition, RowTake, RowCount,
            // The Composition screens' rows (never in the main list; RowCount itself means "no row")
            RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading,
-           RowCarRemove, RowKeepCars, RowEnd };
-// Which screen the menu shows (SwitchMenu): the main list, Composition, or a car's move mode.
-enum class MenuScreen { Main, Composition, Move };
+           RowCarRemove, RowKeepCars,
+           // User 2026-11-08: people (crowd.h), placed and moved as cars are: Add Guy / Select Guy, and the guy's screen
+           RowAddGuy, RowSelectGuy, RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove, RowEnd };
+// Which screen the menu shows (SwitchMenu): the main list, Composition, a car's move mode, or a guy's screen.
+enum class MenuScreen { Main, Composition, Move, Guy };
 
 constexpr float kMinFocusM = 0.3f, kMaxFocusM = 500;
 constexpr float kZoomRepeatFirst = 0.35f, kZoomRepeat = 0.12f;  // pad X / Y held
@@ -176,6 +181,9 @@ struct PhotoMode {
   bool placingNew = false;  // Add Car (Esc removes the car); else Move (Esc puts it back where it was)
   Vec3 placingFrom{};       // Move: where the car stood, and its heading
   float placingFromHeading = 0;
+  bool placingGuy = false;  // placing / moving is a guy (crowd index `guy`), not the chosen car
+  int guy = -1;             // the chosen guy (Select Guy), -1 = none
+  int spawnGuyType = 0;     // the type the next Add Guy starts with (the last one placed)
   const char* footerShown = nullptr;  // the menu's footer text now (SyncFooter)
   int menuReopen = 0;    // frames in which a failed Open is retried (unused since SwitchMenu keeps the menu open)
   RigMode modeBeforeComposition = RigMode::Orbit;  // Camera Mode to give back when Composition is left
@@ -199,6 +207,10 @@ struct PhotoMode {
   watermark::Corner wmCorner = watermark::Corner::BottomRight;
   std::vector<WmEntry> wm;      // the Watermark row's list (LoadWatermarks): None, the built-ins, the folder images
   watermark::Overlay wmOverlay;
+  // Magazine row (magazine_load.h): 0 Off, else a cover of the game's magazines; read from the game's files at the row's first change.
+  int magazine = 0;
+  magazine::Library magazines;
+  watermark::Overlay magOverlay;
   bool driving = false;         // Drive: the world runs and the car takes the driving keys (StartDrive)
   uint8_t savedShowcaseKeys = 0, savedShowcaseDpad = 0;
   int finishAtDrive = 0;        // the player's finish tick when driving started (PlayerFinishTick)
@@ -979,6 +991,8 @@ void Enter(Scene scene) {
   composite::SyncWorld();
   g->menuScreen = MenuScreen::Main;
   g->placing = false;
+  g->placingGuy = false;
+  g->guy = -1;
   g->menuReopen = 0;
   g->rows = RowsFor(scene);
   menu::SetRowCount(static_cast<int>(g->rows.size()));
@@ -1163,6 +1177,7 @@ void FreeProbeAndOverlays() {
   g->probed = g->probeOk = false;
   g->probeStage = 0;
   g->wmOverlay.Free();
+  g->magOverlay.Free();
   g->quadOverlay.Free();
 }
 
@@ -1177,8 +1192,11 @@ void Exit(const char* why, bool byPlayer = false) {
   if (g->menuScreen != MenuScreen::Main && g->rig.mode != g->modeBeforeComposition)
     g->rig.SetMode(g->modeBeforeComposition, g->anchor);
   g->menuScreen = MenuScreen::Main;
-  const bool wasPlacing = g->placing, wasPlacingNew = g->placingNew;
+  // A guy being placed or moved goes with every other guy (crowd::Clear below): only a car's placing matters here.
+  const bool wasPlacing = g->placing && !g->placingGuy, wasPlacingNew = g->placingNew;
   g->placing = false;
+  g->placingGuy = false;
+  g->guy = -1;
   if (g->driving) {  // the freeze is set below either way
     g->driving = false;
     RestoreDriveKeys();
@@ -1259,8 +1277,9 @@ void StartCapture() {
               g->cfg.antialias};
   p.shutterSec = ShutterSec();
   p.outPath = NewPicturePath();
-  p.aspect = g->aspect;
-  p.crop = g->aspect && g->crop;
+  p.aspect = g->magazine ? frame::kMagazine : g->aspect;  // a cover: its own shape, always cropped
+  p.crop = g->magazine || (g->aspect && g->crop);
+  p.magazine = g->magazine;
   if (p.sample.tiles > 1) {
     // 2x: supersampled in one pass (motion blur works); tiles only when the targets don't fit. The probe's targets and
     // the held copies are not needed meanwhile (7-10 bytes a pixel; rebuilt on demand).
@@ -1357,15 +1376,20 @@ constexpr const char* kFooterPlacing = "Enter - Place Car    Q/E - Rotate    Esc
 constexpr const char* kFooterBack = "Esc - Back";
 constexpr const char* kFooterSpeed = "Enter - Your Speed    Esc - Back";
 
+constexpr const char* kFooterAddGuy = "Enter - Add Guy    Esc - Back";
+constexpr const char* kFooterPlacingGuy = "Enter - Place Guy    Q/E - Rotate    Esc - Cancel";
+
 const char* FooterText() {
   switch (g->menuScreen) {
     case MenuScreen::Composition:
-      return g->placing ? kFooterPlacing
-             : CursorRow() == RowSelectCar ? kFooterSelect
+      return g->placing ? (g->placingGuy ? kFooterPlacingGuy : kFooterPlacing)
+             : CursorRow() == RowSelectCar || CursorRow() == RowSelectGuy ? kFooterSelect
              : CursorRow() == RowKeepCars  ? kFooterBack
+             : CursorRow() == RowAddGuy    ? kFooterAddGuy
                                            : kFooterAdd;
     case MenuScreen::Move:
       return g->placing ? kFooterPlacing : CursorRow() == RowCarSpeed ? kFooterSpeed : kFooterBack;
+    case MenuScreen::Guy: return g->placing ? kFooterPlacingGuy : kFooterBack;
     default: return g->padHint ? kFooterPad : kFooterKeys;
   }
 }
@@ -1379,8 +1403,9 @@ void SyncFooter() {
 
 std::vector<int> RowsForScreen() {
   switch (g->menuScreen) {
-    case MenuScreen::Composition: return {RowAddCar, RowSelectCar, RowKeepCars};
+    case MenuScreen::Composition: return {RowAddCar, RowSelectCar, RowAddGuy, RowSelectGuy, RowKeepCars};
     case MenuScreen::Move: return {RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading, RowCarRemove};
+    case MenuScreen::Guy: return {RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove};
     default: return RowsFor(g->scene);
   }
 }
@@ -1408,6 +1433,119 @@ void SwitchMenu(MenuScreen s, int cursorRow) {
   menu::SetRows(static_cast<int>(g->rows.size()), idx);
   SyncFooter();
   g_feKeyArmed[0] = g_feKeyArmed[1] = false;  // the Enter / Esc that switched must not also press a row of the new screen
+}
+
+// ---- Composition's guys (user 2026-11-08: "add people spawning. select the Guy type, move and place like car") --------
+// Add Guy is a button as Add Car: Enter puts a see-through guy at the aim point, facing the camera; Left / Right choose
+// the type, Q / E turn it, Enter places it, Esc removes it. Select Guy (off with no guys) chooses a placed one; its Enter
+// opens the guy's screen: Type, Move (see-through, follows the aim point again; Enter places, Esc puts it back), Heading,
+// Remove Guy; Delete removes it. Guys are drawn only (the game's character class has no collision) and always go when
+// photo mode closes: Keep Cars is for cars, and the crowd bundle must be unloaded before the world runs (crowd.h).
+bool HasGuy() { return g->guy >= 0 && g->guy < crowd::Count(); }
+// "Cap Guy - Cheer", or "Cap Guy - Cheer 2" when there is more than one
+std::string GuyLabel(int i) {
+  if (i < 0 || i >= crowd::Count()) return "";
+  int same = 0, mine = 0;
+  for (int k = 0; k < crowd::Count(); ++k) {
+    if (crowd::TypeOf(k) != crowd::TypeOf(i)) continue;
+    ++same;
+    if (k == i) mine = same;
+  }
+  const std::string name = crowd::TypeName(crowd::TypeOf(i));
+  return same > 1 ? name + " " + std::to_string(mine) : name;
+}
+
+void StartPlacingGuy() {
+  Vec3 at;
+  if (!AimGround(&at)) {
+    Toast("Aim at the ground to place a guy");
+    return;
+  }
+  const CamPose cam = RigPose();
+  const float facing = std::atan2(-cam.fwd.y, -cam.fwd.x) * kRadToDeg;  // looking at the camera
+  std::string why;
+  const int i = crowd::Add(at, facing, g->spawnGuyType, &why);
+  if (i < 0) {
+    Toast("No guy: " + why);
+    return;
+  }
+  crowd::SetGhost(i, true);
+  g->guy = i;
+  g->placing = g->placingGuy = g->placingNew = true;
+  RestartPreview();
+  SwitchMenu(MenuScreen::Composition, RowAddGuy);
+}
+
+void FollowAimGuy() {  // per frame while a guy is placed or moved
+  if (!HasGuy()) {
+    g->placing = g->placingGuy = false;
+    return;
+  }
+  Vec3 at;
+  if (AimGround(&at) && Length(at - crowd::PosOf(g->guy)) > 0.005f) {
+    crowd::Place(g->guy, at, crowd::FacingOf(g->guy));
+    RestartPreview();
+  }
+}
+
+void StartMovingGuy() {
+  if (!HasGuy()) return;
+  g->placingFrom = crowd::PosOf(g->guy);
+  g->placingFromHeading = crowd::FacingOf(g->guy);
+  crowd::SetGhost(g->guy, true);
+  g->placing = g->placingGuy = true;
+  g->placingNew = false;
+  RestartPreview();
+  SwitchMenu(MenuScreen::Guy, RowGuyMove);
+}
+
+void FinishPlacingGuy(bool keep) {
+  g->placing = g->placingGuy = false;
+  if (!g->placingNew) {  // Move: placed, or back where it stood
+    if (HasGuy()) {
+      if (!keep) crowd::Place(g->guy, g->placingFrom, g->placingFromHeading);
+      crowd::SetGhost(g->guy, false);
+    }
+    RestartPreview();
+    SwitchMenu(MenuScreen::Guy, RowGuyMove);
+    return;
+  }
+  if (HasGuy()) {
+    if (!keep) {
+      crowd::Remove(g->guy);
+      g->guy = crowd::Count() - 1;
+    } else {
+      crowd::SetGhost(g->guy, false);
+      g->spawnGuyType = crowd::TypeOf(g->guy);
+      Toast(GuyLabel(g->guy) + " placed");
+    }
+  }
+  RestartPreview();
+  SwitchMenu(MenuScreen::Composition, RowAddGuy);
+}
+
+void RemoveChosenGuy() {
+  if (!HasGuy()) return;
+  const std::string name = GuyLabel(g->guy);
+  crowd::Remove(g->guy);
+  if (g->guy >= crowd::Count()) g->guy = crowd::Count() - 1;
+  Toast(name + " removed");
+  RestartPreview();
+  SwitchMenu(MenuScreen::Composition, crowd::Count() ? RowSelectGuy : RowAddGuy);
+}
+
+void CycleGuyType(int dir) {  // Add Guy while placing, and Type
+  if (!HasGuy()) return;
+  std::string why;
+  if (!crowd::SetType(g->guy, crowd::TypeOf(g->guy) + dir, &why)) Toast("No guy: " + why);
+  if (!HasGuy()) {  // the old type could not be rebuilt either
+    g->guy = crowd::Count() - 1;
+    g->placing = g->placingGuy = false;
+    SwitchMenu(MenuScreen::Composition, RowAddGuy);
+  } else if (g->placingNew) {
+    g->spawnGuyType = crowd::TypeOf(g->guy);
+  }
+  RestartPreview();
 }
 
 composite::Car* ChosenCar() {
@@ -1460,6 +1598,7 @@ void StartPlacing() {
 }
 
 void FollowAim() {  // per frame while placing
+  if (g->placingGuy) return FollowAimGuy();
   composite::Car* c = ChosenCar();
   if (!c) {
     g->placing = false;
@@ -1487,6 +1626,7 @@ void StartMoving() {
 }
 
 void FinishPlacing(bool keep) {
+  if (g->placingGuy) return FinishPlacingGuy(keep);
   composite::Car* c = ChosenCar();
   g->placing = false;
   if (!g->placingNew) {  // Move: placed, or back where it stood
@@ -1556,14 +1696,32 @@ void SelectNextCar(int dir) {
 
 // ---- menu -----------------------------------------------------------------------------------
 // Menu rows are read-only while the shutter is open: the exposure uses the settings it started with.
+// Magazine on: the shape and the marks are the cover's (user 2026-11-08); the rows keep their values for Off.
+bool GreyedByMagazine(int row) {
+  return magazine::GreyedByMagazine(g->magazine, row == RowAspect || row == RowCrop || row == RowWatermark ||
+                                                     row == RowWatermarkPos);
+}
+
 void Adjust(int row, int dir) {
   if (g->state != State::Active) return;
+  if (GreyedByMagazine(row)) return;  // their values wait for Magazine Off
   const bool fine = g->input.KeyDown(VK_CONTROL);
   composite::Car* car = ChosenCar();
   switch (row) {
+    case RowAddGuy:  // the type selector while placing
+      if (g->placing && g->placingGuy) CycleGuyType(dir);
+      break;
+    case RowGuyType: CycleGuyType(dir); break;
+    case RowSelectGuy:
+      if (crowd::Count()) g->guy = ((g->guy + dir) % crowd::Count() + crowd::Count()) % crowd::Count();
+      break;
+    case RowGuyHeading:
+      if (HasGuy())
+        crowd::Place(g->guy, crowd::PosOf(g->guy), crowd::FacingOf(g->guy) + dir * (fine ? 1.f : 5.f)), RestartPreview();
+      break;
     case RowAddCar:  // the model selector while placing
     case RowCarModel:
-      if (!car || (row == RowAddCar && !g->placing)) break;
+      if (!car || (row == RowAddCar && (!g->placing || g->placingGuy))) break;
       ForgetCarPointer(car);
       composite::CycleModel(dir);
       g->spawnModel += dir;
@@ -1624,19 +1782,34 @@ void Adjust(int row, int dir) {
         g->wmCorner = static_cast<watermark::Corner>(Wrap(static_cast<int>(g->wmCorner) + dir, kCorners));
       }
       break;
+    case RowMagazine:
+      // The next cover that decodes (Off always can); one that does not stays in the list but is stepped over.
+      if (g->magazines.Load())
+        for (int n = g->magazines.Count() + 1, i = Wrap(g->magazine + dir, n); ; i = Wrap(i + dir, n))
+          if (i == 0 || g->magazines.Image(i)) {
+            g->magazine = i;
+            g->magOverlay.Free();  // its texture is keyed by the image's address, which a new cover may reuse
+            break;
+          }
+      break;
     default: break;
   }
 }
 
 bool IsActionRow(int row) {
   return row == RowTake || row == RowDrive || row == RowComposition || row == RowCarRemove || row == RowCarMove ||
-         (row == RowAddCar && !g->placing);
+         (row == RowAddCar && !g->placing) || row == RowGuyRemove || row == RowGuyMove || (row == RowAddGuy && !g->placing);
 }
 // The focus distance is shown live in every mode but only editable in Manual (native disabled row: grey, skipped).
 bool IsRowEnabled(int row) {
   if (row == RowSelectCar) return SpawnedCount() > 0 && !g->placing;
+  if (row == RowSelectGuy) return crowd::Count() > 0 && !g->placing;
   if (g->placing && g->menuScreen == MenuScreen::Move) return row == RowCarMove;  // the cursor stays on Move
+  if (g->placing && g->menuScreen == MenuScreen::Guy) return row == RowGuyMove;
+  // Add Car / Add Guy while placing: the other rows are off, so Enter elsewhere cannot place the wrong kind
+  if (g->placing && g->menuScreen == MenuScreen::Composition) return row == (g->placingGuy ? RowAddGuy : RowAddCar);
   if (row == RowFocus) return g->focusMode == FocusMode::Manual;
+  if (GreyedByMagazine(row)) return false;
   if (row == RowWatermarkPos) return g->watermark != 0;
   if (row == RowCrop) return g->aspect != 0;
   return true;
@@ -1653,6 +1826,11 @@ void Activate(int row) {
   } else if (row == RowCarRemove) RemoveChosen();
   else if (row == RowCarMove) g->placing ? FinishPlacing(true) : StartMoving();
   else if (row == RowCarSpeed) MatchPlayerSpeed();
+  else if (row == RowAddGuy) g->placing ? FinishPlacing(true) : StartPlacingGuy();
+  else if (row == RowSelectGuy) {
+    if (HasGuy()) SwitchMenu(MenuScreen::Guy, RowGuyType);
+  } else if (row == RowGuyRemove) RemoveChosenGuy();
+  else if (row == RowGuyMove) g->placing ? FinishPlacing(true) : StartMovingGuy();
   else if (row >= RowAddCar) {
   }  // the car's value rows: Left / Right only
   else if (row == RowWheel) {  // Enter: back to the car's own angle
@@ -1668,10 +1846,12 @@ std::string RowLabel(int row) {
   static const char* names[RowCount] = {"Camera Mode", "Focal Length", "Roll",     "Focus Target",
                                         "Focus Mode", "Focus",        "Aperture", "Shutter Speed",
                                         "Shutter Follow", "Resolution", "Aspect Ratio", "Crop to Ratio", "Grid", "Wheel Angle",
-                                        "Watermark", "Watermark Pos.",
+                                        "Watermark", "Watermark Pos.", "Magazine",
                                         "Drive", "Composition", "Take Picture"};
   static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",      "Move",
-                                                 "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars"};
+                                                 "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars",
+                                                 "Add Guy", "Select Guy", "Type",       "Move",       "Heading",
+                                                 "Remove Guy"};
   if (row >= RowAddCar && row < RowEnd) return comp[row - RowAddCar];
   return row >= 0 && row < RowCount ? names[row] : "";
 }
@@ -1707,7 +1887,18 @@ std::string RowValue(int row) {
       break;
     case RowWatermark: return g->watermark < static_cast<int>(g->wm.size()) ? g->wm[g->watermark].name : "None";
     case RowWatermarkPos: return watermark::CornerName(g->wmCorner);
-    case RowAddCar: return g->placing ? CarLabel(ChosenCar()) : "";
+    case RowMagazine: return g->magazines.Name(g->magazine);
+    case RowAddCar: return g->placing && !g->placingGuy ? CarLabel(ChosenCar()) : "";
+    case RowAddGuy: return g->placing && g->placingGuy ? GuyLabel(g->guy) : "";
+    case RowSelectGuy: return g->placing ? "" : GuyLabel(g->guy);
+    case RowGuyType: return GuyLabel(g->guy);
+    case RowGuyHeading:
+      if (!HasGuy()) return "";
+      {
+        const float h = crowd::FacingOf(g->guy);
+        std::snprintf(b, sizeof b, "%.0f\xB0", h < 0 ? h + 360 : h);
+      }
+      return b;
     case RowSelectCar: return g->placing ? "" : CarLabel(ChosenCar());
     case RowCarModel: return CarLabel(ChosenCar());
     case RowKeepCars: return g->keepCars ? "On" : "Off";
@@ -1741,7 +1932,7 @@ std::string StatusText() {
     return b;
   }
   if (g->toastTime > 0) return g->toast;
-  if (g->menuScreen != MenuScreen::Main)
+  if (g->menuScreen == MenuScreen::Composition || g->menuScreen == MenuScreen::Move)
     if (const composite::Car* c = ChosenCar()) {
       const std::string st = composite::StateText(*c);  // "loading", "failed: ..."; empty when drawn
       if (!st.empty()) return CarLabel(c) + " " + st;
@@ -1753,6 +1944,7 @@ std::string TitleText() {
   switch (g->menuScreen) {
     case MenuScreen::Composition: return "Composition";
     case MenuScreen::Move: return ChosenCar() ? CarLabel(ChosenCar()) : "Composition";
+    case MenuScreen::Guy: return HasGuy() ? GuyLabel(g->guy) : "Composition";
     default: return "Photo Mode";
   }
 }
@@ -1763,6 +1955,7 @@ void MenuBack() {
   else if (g->backGuard > 0) return;
   else if (g->placing) FinishPlacing(false);
   else if (g->menuScreen == MenuScreen::Move) SwitchMenu(MenuScreen::Composition, RowSelectCar);
+  else if (g->menuScreen == MenuScreen::Guy) SwitchMenu(MenuScreen::Composition, RowSelectGuy);
   else if (g->menuScreen == MenuScreen::Composition) SwitchMenu(MenuScreen::Main, RowComposition);
   else Exit("menu back", true);
 }
@@ -1823,40 +2016,26 @@ void HandleCompositeKeys(float dt) {
   Input& in = g->input;
   // While a car follows the aim point (Move, and Add Car's placing alike), Q / E turn it (user 2026-11-08), 60 deg/s,
   // Shift x4, Ctrl x0.25; WASD stay the camera. The see-through preview turns; the real car takes the heading on Enter.
-  if (g->placing)
-    if (composite::Car* car = ChosenCar()) {
-      const float turn = (in.KeyDown('Q') ? 1.f : 0.f) - (in.KeyDown('E') ? 1.f : 0.f);
-      if (turn != 0) {
-        const float mul = in.KeyDown(VK_SHIFT) ? 4.f : in.KeyDown(VK_CONTROL) ? 0.25f : 1.f;
+  // A guy being placed or moved turns the same way (user 2026-11-08: "move and place like car").
+  if (g->placing) {
+    const float turn = (in.KeyDown('Q') ? 1.f : 0.f) - (in.KeyDown('E') ? 1.f : 0.f);
+    const float mul = in.KeyDown(VK_SHIFT) ? 4.f : in.KeyDown(VK_CONTROL) ? 0.25f : 1.f;
+    if (turn != 0 && g->placingGuy && HasGuy()) {
+      crowd::Place(g->guy, crowd::PosOf(g->guy), crowd::FacingOf(g->guy) + turn * 60.f * mul * dt);
+      RestartPreview();
+    } else if (turn != 0 && !g->placingGuy)
+      if (composite::Car* car = ChosenCar()) {
         car->headingDeg = composite::WrapDeg(car->headingDeg + turn * 60.f * mul * dt);
         RestartPreview();
       }
-    }
-  // Delete: the chosen car, on the Composition screen and in move mode (not while one is being placed)
-  if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main && ChosenCar()) RemoveChosen();
-  // V, not G: NFSU2 Extra Options binds G to its headlight toggle (Off / Low / High, its INI [Hotkeys] Headlights = 71)
-  // and reads it while photo mode is open ([game] 2026-11-07: each crowd spawn stepped the car's headlight halos).
-  if (in.KeyPressed('V')) {  // crowd spike: a spectator where the camera aims (Shift: remove the last one)
-    if (in.KeyDown(VK_SHIFT)) {
-      crowd::RemoveLast();
-      char b[48];
-      std::snprintf(b, sizeof b, "%d people", crowd::Count());
-      Toast(b);
-    } else if (Vec3 at; !AimGround(&at)) {
-      Toast("Aim at the ground to place a person");
-    } else {
-      // Facing the camera: yaw from the person towards the eye [INF: which local axis is the character's front is not
-      // known yet; the user's shot tells].
-      const CamPose cam = RigPose();
-      const float yaw = std::atan2(-cam.fwd.y, -cam.fwd.x) * kRadToDeg;
-      std::string why;
-      if (!crowd::Add(at, yaw, &why)) Toast(("No person: " + why).c_str());
-      else {
-        char b[48];
-        std::snprintf(b, sizeof b, "%d people", crowd::Count());
-        Toast(b);
-      }
-    }
+  }
+  // Delete: the chosen guy on its screen or with Select Guy under the cursor; else the chosen car, on the Composition
+  // screen and in move mode (not while one is being placed). The crowd spike's V key is gone: Add Guy replaces it.
+  if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main) {
+    if (g->menuScreen == MenuScreen::Guy || (g->menuScreen == MenuScreen::Composition && CursorRow() == RowSelectGuy))
+      RemoveChosenGuy();
+    else if (ChosenCar())
+      RemoveChosen();
   }
 }
 
@@ -2228,16 +2407,19 @@ void DrawOverlays(IDirect3DDevice9* dev, bool resolve = false) {
     w *= tiles;
     h *= tiles;
   }
-  const int aspect = g->state == State::Capturing ? g->capture.Params().aspect : g->aspect;
+  const int mag = g->state == State::Capturing ? g->capture.Params().magazine : g->magazine;
+  const int aspect = g->state == State::Capturing ? g->capture.Params().aspect : mag ? frame::kMagazine : g->aspect;
   const frame::Rect area = frame::Fit(w, h, aspect);
   frame::Rect bars[4];
   grid::Line quads[4];
   const int nBars = frame::Bars(w, h, area, bars);
   for (int i = 0; i < nBars; ++i) quads[i] = {bars[i].x - ox, bars[i].y - oy, bars[i].w, bars[i].h};
   g->quadOverlay.Draw(dev, quads, nBars, 0xFF000000u);
-  if (g->watermark && EnsureWatermark(g->watermark)) {
-    const watermark::Rect a{static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.w),
-                            static_cast<float>(area.h)};
+  const watermark::Rect a{static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.w),
+                          static_cast<float>(area.h)};
+  if (mag) {  // the cover over the whole photo area, which has its shape (frame::kMagazine)
+    if (auto img = g->magazines.Image(mag)) g->magOverlay.DrawRect(dev, img.get(), a, ox, oy);
+  } else if (g->watermark && EnsureWatermark(g->watermark)) {
     g->wmOverlay.Draw(dev, g->wm[g->watermark].mark, g->wmCorner, a, h, ox, oy);
   }
   if (g->grid && !resolve) {

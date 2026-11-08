@@ -8,17 +8,19 @@
 
 namespace photomode::frame {
 
-constexpr int kCount = 11;
+constexpr int kCount = 11;  // the Aspect Ratio row's choices
+// Not on the row: the shape of a magazine cover (Magazine row, magazine.h: 335 x 430 texels of the game's covers).
+constexpr int kMagazine = kCount;
 inline const char* Name(int i) {
-  static const char* n[kCount] = {"Native", "16:9", "16:10", "2.37:1", "4:3", "3:2",
-                                  "1:1",    "9:16", "10:16", "3:4",    "1:2.37"};
-  return i >= 0 && i < kCount ? n[i] : n[0];
+  static const char* n[kCount + 1] = {"Native", "16:9", "16:10", "2.37:1", "4:3", "3:2",
+                                      "1:1",    "9:16", "10:16", "3:4",    "1:2.37", "Magazine"};
+  return i >= 0 && i <= kMagazine ? n[i] : n[0];
 }
 // Width : height as two whole numbers (2.37:1 as 237:100); Native is 0:0.
 inline void Ratio(int i, int* rw, int* rh) {
-  static const int r[kCount][2] = {{0, 0}, {16, 9}, {16, 10}, {237, 100}, {4, 3},  {3, 2},
-                                   {1, 1}, {9, 16}, {10, 16}, {3, 4},     {100, 237}};
-  const int k = i >= 0 && i < kCount ? i : 0;
+  static const int r[kCount + 1][2] = {{0, 0}, {16, 9}, {16, 10}, {237, 100}, {4, 3},  {3, 2},
+                                       {1, 1}, {9, 16}, {10, 16}, {3, 4},     {100, 237}, {335, 430}};
+  const int k = i >= 0 && i <= kMagazine ? i : 0;
   *rw = r[k][0];
   *rh = r[k][1];
 }

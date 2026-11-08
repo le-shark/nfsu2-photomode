@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "composite_math.h"
+#include "crowd.h"
 #include "realcar.h"
 #include "u2sdk/game.h"
 #include "u2sdk/hook.h"
@@ -884,6 +885,16 @@ void __cdecl GhostPass() {
       g_ghostRound = round;
       RenderSpawned(sp, g_lastCarView, reinterpret_cast<float*>(sp.standin + 0xD0), 0, 0, 0, Var<int>(kRenderArg11),
                     Var<int>(kRenderArg12));
+      Flush();
+    }
+    g_ghostRound = 0;
+  }
+  // Composition's person being placed (crowd.h): its body strips go through the same queue and flush (0x61D150 ->
+  // 0x5C5930 -> 0x5CEB30 -> lists 0x870D30 / 0x8712F0, drawn by 0x5CF420) [checked], so the same two rounds.
+  if (crowd::HasGhost()) {
+    for (int round = 1; round <= 2; ++round) {
+      g_ghostRound = round;
+      crowd::SubmitGhosts(g_lastCarView);
       Flush();
     }
     g_ghostRound = 0;

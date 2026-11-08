@@ -1,5 +1,5 @@
-// Crowd feasibility spike (crowd.h). Every address and step: docs/research/2026-11-07-crowd-spawn-recipe.md
-// (workspace), section 9 "Build recipe"; the facts are also in docs/kb/verified-in-binary.md.
+// Composition's people (crowd.h). Every address and step: docs/research/2026-11-07-crowd-spawn-recipe.md (workspace),
+// section 9 "Build recipe"; the facts are also in docs/kb/verified-in-binary.md.
 #include "crowd.h"
 
 #include <windows.h>
@@ -28,9 +28,22 @@ T& At(uint8_t* p, size_t off) { return *reinterpret_cast<T*>(p + off); }
 // ZPM_Car paths and the scene itself (0x80037020, never loaded: it would register the scene) [checked, file walk].
 constexpr const char* kBundle = "NIS\\Scene_EndingNis04_BundleB.bun";
 constexpr uint32_t kLoadBegin = 0x500, kLoadEnd = 0xAECB0;
-// The 12 actor records (0x37040 chunks; the 0x90-byte info at +0x10 after the 8 bytes of 0x11 pad) [checked].
-constexpr uint32_t kRecords[12] = {0xAF990, 0xAFA30, 0xAFAD0, 0xAFB70, 0xAFC10, 0xAFCB0,
-                                   0xAFD50, 0xAFDF0, 0xAFE90, 0xAFF30, 0xAFFD0, 0xB0070};
+// The Guy types: the 12 actor records (0x37040 chunks; the 0x90-byte info at +0x10 after the 8 bytes of 0x11 pad)
+// [checked], mesh and clip per record (research section 7.1). 0xAFF30 is 0xAFDF0 again (CROWD_MALE_01,
+// crowd_male_cheer_01_s, loop 0-95), so 11 types. Meshes named by their one texture: CROWD_MALE_01 CAP, CROWD_MALE_02
+// ARMY, CROWD_FEMALE_02 FEMALE_BUNS, CROWD_FEMALE_01 DREADS.
+struct Type {
+  uint32_t record;
+  const char* name;
+};
+constexpr Type kTypes[] = {
+    {0xAFDF0, "Cap Guy - Cheer"},     {0xAF990, "Cap Guy - Couple"},    {0xB0070, "Cap Guy - Group Cheer"},
+    {0xAFE90, "Army Guy - Cheer"},    {0xAFA30, "Army Guy - Couple"},   {0xAFFD0, "Army Guy - Group Cheer"},
+    {0xAFAD0, "Buns Girl - Cheer"},   {0xAFB70, "Buns Girl - Arm Out"}, {0xAFCB0, "Buns Girl - Group Cheer"},
+    {0xAFC10, "Dreads Girl - Cheer"}, {0xAFD50, "Dreads Girl - Group Cheer"},
+};
+constexpr int kTypeCount = static_cast<int>(sizeof kTypes / sizeof kTypes[0]);
+int WrapType(int t) { return ((t % kTypeCount) + kTypeCount) % kTypeCount; }
 
 auto LoadChunks = Fn<void(__cdecl*)(void*, int)>(0x577AB0);    // the game's walker: 0x570D70 per chunk + tail
 auto UnloadChunks = Fn<void(__cdecl*)(void*, int)>(0x577B10);  // its twin, reverse order
@@ -48,6 +61,12 @@ using SetTimeFn = void(__fastcall*)(void*, void*, float);
 using ShadowFn = void(__fastcall*)(void*, void*, void*, int);
 template <typename F>
 F Slot(uint8_t* e, int i) { return reinterpret_cast<F>((*reinterpret_cast<uintptr_t**>(e))[i]); }
+// 0x431280 thiscall(e; bone, float* out) ret 8: the bone's world position, as Init's ground snap uses it (0x437EC9);
+// SetLocalMatrix 0x40EFE0 thiscall(node; m) ret 4 [checked].
+auto BonePos = Fn<void(__fastcall*)(void*, void*, int, float*)>(0x431280);
+auto SetLocal = Fn<void(__fastcall*)(void*, void*, const float*)>(0x40EFE0);
+// WorldModel draw 0x61D150 thiscall(wm; view, flags) ret 8 (0x61D4A7) [checked].
+auto DrawModel = Fn<void(__fastcall*)(void*, void*, void*, int)>(0x61D150);
 
 constexpr uintptr_t kCrowdEnable = 0x870CD0;   // g_CrowdEnable: gates skinned bodies and the crowd pass
 constexpr uintptr_t kShadowTexture = 0x827B24; // CHARACTERSHADOW TextureInfo the shadow quad uses
@@ -58,12 +77,28 @@ constexpr uintptr_t kPools[3] = {0x8A1BCC, 0x827B54, 0x8A1D08};
 constexpr const char* kPoolNames[3] = {"SpaceNode", "AnimCtrl", "WorldModel"};
 constexpr int kMaxPeople = 20;
 
+// Bones of the crowd skeletons Bip02 / Bip03 (24 bones each): the index is the bone's offset in the skeleton ELF's .data
+// / 16, the same order in both [checked: the symtabs of the two 0xE34009 chunks, file offsets 0x6C580 / 0x6D800]:
+// 1 Pelvis (the bone Init's ground snap reads), 3 L Thigh, 6 R Thigh, 12 L Clavicle, 18 R Clavicle; the shadow's bone
+// table 0x7EA1E0 for bone-map type 1 is {5, 8, 15, 21} = L Foot, R Foot, L Hand, R Hand, which fits.
+constexpr int kPelvis = 1, kLThigh = 3, kRThigh = 6, kLClavicle = 12, kRClavicle = 18;
+
+struct Person {
+  uint8_t* e = nullptr;
+  int type = 0;
+  Vec3 at;
+  float facingDeg = 0;
+  float offsetDeg = 0;  // where the posed body looks, from the model's +x (measured once it is built)
+  float t = 1;          // the pose: seconds into the clip
+  bool ghost = false;
+};
+
 struct State {
   uint8_t* buf = nullptr;  // the whole bundle at its file offsets (the loaders work in place: kept until unloaded)
   bool loaded = false;     // our chunks are loaded (false in reuse mode)
   bool reuse = false;      // an NIS of the race was resident: its resources are used, nothing loaded
-  std::vector<uint8_t*> people;
-  int next = 0;
+  std::vector<Person> people;
+  uint32_t serial = 0;
   bool crowdSaved = false;
   int crowdWas = 0;
   bool shadowSet = false;
@@ -144,108 +179,194 @@ bool Prepare(std::string* why) {
   return true;
 }
 
-void __cdecl CrowdPassDetour(void* view, int flags) {
-  oCrowdPass(view, flags);
-  // Our people belong to no scene, so the pass skips them: their shadows here, inside its effect Begin / End.
-  for (uint8_t* e : s.people) Slot<ShadowFn>(e, 7)(e, nullptr, view, flags & 0x800);
+float Wrap180(float d) {
+  while (d > 180) d -= 360;
+  while (d <= -180) d += 360;
+  return d;
+}
+Vec3 Bone(uint8_t* e, int i) {
+  alignas(16) float p[4] = {};
+  BonePos(e, nullptr, i, p);
+  return {p[0], p[1], p[2]};
 }
 
-}  // namespace
+// Where the posed body looks: the skeleton's right (R minus L, thighs and clavicles together) turned a quarter left
+// about z up, i.e. up x right (the world is z up with headings counter-clockwise from +x, as the cars' [game]
+// 2026-11-08).
+float BodyFacingDeg(uint8_t* e) {
+  const Vec3 l1 = Bone(e, kLThigh), r1 = Bone(e, kRThigh), l2 = Bone(e, kLClavicle), r2 = Bone(e, kRClavicle);
+  const float rx = (r1.x - l1.x) + (r2.x - l2.x), ry = (r1.y - l1.y) + (r2.y - l2.y);
+  return std::atan2(rx, -ry) * 57.29578f;
+}
 
-bool Add(const Vec3& at, float yawDeg, std::string* why) {
-  if (Var<int>(addr::GameFlowState) != 6) {
-    *why = "only in a race or free roam";
-    return false;
-  }
-  if (static_cast<int>(s.people.size()) >= kMaxPeople) {
-    *why = "20 people at most";
-    return false;
-  }
-  if (!Prepare(why)) return false;
-  if (!PoolsHaveRoom()) {
-    *why = "the game's character slots are full";
-    return false;
-  }
-  // The next spectator whose resources resolve (all of them when we loaded the bundle).
-  const uint8_t* rec = nullptr;
-  int k = 0;
-  for (int tries = 0; tries < 12 && !rec; ++tries) {
-    k = (s.next + tries) % 12;
-    if (Resolves(s.buf + kRecords[k] + 0x10)) rec = s.buf + kRecords[k] + 0x10;
-  }
-  if (!rec) {
-    *why = "no spectator resources";
-    return false;
-  }
-  s.next = k + 1;
-  alignas(16) uint8_t info[0x90];
-  std::memcpy(info, rec, sizeof info);
-  At<uint32_t>(info, 0x04) = 0x50484D00u + static_cast<uint32_t>(s.people.size());  // any instance hash
-  // The local matrix = the world matrix (parent 0): rows x, y, z axis, then the position; z up, unit scale.
-  const float yaw = yawDeg * 3.14159265f / 180.f, c = std::cos(yaw), sn = std::sin(yaw);
-  const float m[16] = {c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, at.x, at.y, at.z, 1};
-  std::memcpy(info + 0x10, m, sizeof m);
-  uint8_t* e = MakeCharacter(1);
-  if (!e) {
-    *why = "out of memory";
-    return false;
-  }
-  if (!Slot<InitFn>(e, 1)(e, nullptr, info, nullptr)) {
-    Slot<DeleteFn>(e, 0)(e, nullptr, 1);
-    *why = "the game refused the character";
-    U2LOG("crowd: Init failed for record %X", kRecords[k]);
-    return false;
-  }
-  // A pose: the middle of the loop range (0x40 flag) or one second in; time runs 15 frames a second (30 x 0.5).
-  const int flags = At<int>(info, 0x0C), ls = At<int>(info, 0x80), le = At<int>(info, 0x84);
-  const float t = (flags & 0x40) && le > ls ? (ls + le) * 0.5f / 15.f : 1.f;
-  Slot<SetTimeFn>(e, 5)(e, nullptr, t);
+// Pose and stand person p at p.at facing p.facingDeg. The keep-on-ground step (UpdateTimeStep 0x436050 via SetTime) sets
+// e+0x20 to the ground height under the pelvis, smoothed half / half with the last one when e+0x19 != 0 (0x4361D2..
+// 0x4361FC), and moves the local z by height - pelvis z + 0.05 (0x436200..0x436216) [checked]: e+0x19 is cleared first,
+// so a person moved to other ground takes its height at once. The crowd clips carry the position in the pelvis bone
+// (EndingNis04: "crowd runs up to car"; [game] 2026-11-07 bodies stood metres off): the origin then moves by the pelvis's
+// ground offset and the pose is redone ([game] 2026-11-07: 0.00 m after it).
+void Pose(Person& p, bool log) {
+  uint8_t* e = p.e;
   uint8_t* node = At<uint8_t*>(e, 0xC);
-  // The crowd clips carry the person's position in the pelvis bone (EndingNis04: "crowd runs up to car"), so the
-  // body can stand metres from the origin we gave ([game] 2026-11-07: "not exactly where aimed but well off
-  // sometimes"; the log had origin = aim point every time). Move the origin by the pelvis's ground offset so the
-  // body stands where aimed, then pose again (it re-grounds). Pelvis = bone 1: 0x431280 thiscall(e; bone, float* out)
-  // ret 8 gives its world position, as Init's ground snap uses it (0x437EC9); SetLocalMatrix 0x40EFE0
-  // thiscall(node; m) ret 4 [checked].
-  auto BonePos = Fn<void(__fastcall*)(void*, void*, int, float*)>(0x431280);
-  auto SetLocal = Fn<void(__fastcall*)(void*, void*, const float*)>(0x40EFE0);
-  alignas(16) float p[4] = {};
-  BonePos(e, nullptr, 1, p);
-  const float dx = p[0] - at.x, dy = p[1] - at.y;
+  const float yaw = (p.facingDeg - p.offsetDeg) / 57.29578f, c = std::cos(yaw), sn = std::sin(yaw);
+  alignas(16) float m[16] = {c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, p.at.x, p.at.y, p.at.z, 1};
+  At<uint8_t>(e, 0x19) = 0;
+  SetLocal(node, nullptr, m);
+  Slot<SetTimeFn>(e, 5)(e, nullptr, p.t);
+  const Vec3 pelvis = Bone(e, kPelvis);
+  const float dx = pelvis.x - p.at.x, dy = pelvis.y - p.at.y;
   if (dx * dx + dy * dy > 0.05f * 0.05f) {
     alignas(16) float local[16];
     std::memcpy(local, node + 0x50, sizeof local);
     local[12] -= dx;
     local[13] -= dy;
+    At<uint8_t>(e, 0x19) = 0;
     SetLocal(node, nullptr, local);
-    Slot<SetTimeFn>(e, 5)(e, nullptr, t);
-    alignas(16) float q[4] = {};
-    BonePos(e, nullptr, 1, q);
-    U2LOG("crowd: pelvis was %.2f m off the aim point (%.2f, %.2f); after the move %.2f m", std::sqrt(dx * dx + dy * dy),
-          dx, dy, std::sqrt((q[0] - at.x) * (q[0] - at.x) + (q[1] - at.y) * (q[1] - at.y)));
+    Slot<SetTimeFn>(e, 5)(e, nullptr, p.t);
   }
-  s.people.push_back(e);
-  const float* w = reinterpret_cast<const float*>(node + 0x10);
-  U2LOG("crowd: person %zu = record %X (flags %X, t %.2f s) at (%.1f %.1f %.1f) yaw %.0f: node %p model %p anim %p "
-        "palette %p grounded %d bonemap %d world (%.1f %.1f %.1f)",
-        s.people.size(), kRecords[k], flags, t, at.x, at.y, at.z, yawDeg, node, At<void*>(e, 0x10), At<void*>(e, 0x14),
-        At<void*>(node, 0xE8), At<uint8_t>(e, 0x19), At<int>(e, 0x24), w[12], w[13], w[14]);
+  if (log) {
+    const Vec3 q = Bone(e, kPelvis);
+    U2LOG("crowd: %s at (%.1f %.1f %.1f) facing %.0f: pelvis was %.2f m off, now %.2f m; body looks %.0f (model yaw %.0f)",
+          kTypes[p.type].name, p.at.x, p.at.y, p.at.z, p.facingDeg, std::sqrt(dx * dx + dy * dy),
+          std::sqrt((q.x - p.at.x) * (q.x - p.at.x) + (q.y - p.at.y) * (q.y - p.at.y)), BodyFacingDeg(e),
+          p.facingDeg - p.offsetDeg);
+  }
+}
+
+void HideFromBodyPass(Person& p) {
+  // The game's body pass 0x61D4B0 skips a WorldModel with +0x10 == 0 (0x61D4F3..0x61D4F8; its ctor 0x61D050 sets 1)
+  // [checked]: a ghost draws only where SubmitGhosts calls its draw.
+  if (p.e)
+    if (uint8_t* wm = At<uint8_t*>(p.e, 0x10)) At<int>(wm, 0x10) = p.ghost ? 0 : 1;
+}
+
+// A character of p.type, built and posed (p.e set). False with a reason.
+bool Build(Person& p, std::string* why) {
+  if (!Prepare(why)) return false;
+  if (!PoolsHaveRoom()) return *why = "the game's character slots are full", false;
+  const uint8_t* rec = s.buf + kTypes[p.type].record + 0x10;
+  if (!Resolves(rec)) return *why = "this type is not available here", false;
+  alignas(16) uint8_t info[0x90];
+  std::memcpy(info, rec, sizeof info);
+  At<uint32_t>(info, 0x04) = 0x50484D00u + (s.serial++ & 0xFF);  // any instance hash
+  // The local matrix = the world matrix (parent 0): rows x, y, z axis, then the position; z up, unit scale.
+  const float yaw = p.facingDeg / 57.29578f, c = std::cos(yaw), sn = std::sin(yaw);
+  const float m[16] = {c, sn, 0, 0, -sn, c, 0, 0, 0, 0, 1, 0, p.at.x, p.at.y, p.at.z, 1};
+  std::memcpy(info + 0x10, m, sizeof m);
+  uint8_t* e = MakeCharacter(1);
+  if (!e) return *why = "out of memory", false;
+  if (!Slot<InitFn>(e, 1)(e, nullptr, info, nullptr)) {
+    Slot<DeleteFn>(e, 0)(e, nullptr, 1);
+    U2LOG("crowd: Init failed for record %X", kTypes[p.type].record);
+    return *why = "the game refused the character", false;
+  }
+  // A pose: the middle of the loop range (0x40 flag) or one second in; time runs 15 frames a second (30 x 0.5).
+  const int flags = At<int>(info, 0x0C), ls = At<int>(info, 0x80), le = At<int>(info, 0x84);
+  p.t = (flags & 0x40) && le > ls ? (ls + le) * 0.5f / 15.f : 1.f;
+  p.e = e;
+  // Which way the body looks was not known from the data (the spike's open point), so it is measured on the posed
+  // skeleton at model yaw = facing; the difference is this type's offset, and the pose is redone with it.
+  p.offsetDeg = 0;
+  Pose(p, false);
+  p.offsetDeg = Wrap180(BodyFacingDeg(e) - p.facingDeg);
+  U2LOG("crowd: %s (record %X, flags %X, t %.2f s): its body looks %+.0f deg from the model's +x", kTypes[p.type].name,
+        kTypes[p.type].record, flags, p.t, p.offsetDeg);
+  Pose(p, true);
+  HideFromBodyPass(p);
   return true;
 }
 
-void RemoveLast() {
-  if (s.people.empty()) return;
-  uint8_t* e = s.people.back();
-  s.people.pop_back();
-  Slot<DeleteFn>(e, 0)(e, nullptr, 1);
+void Destroy(Person& p) {
+  if (p.e) Slot<DeleteFn>(p.e, 0)(p.e, nullptr, 1);
+  p.e = nullptr;
+}
+
+void __cdecl CrowdPassDetour(void* view, int flags) {
+  oCrowdPass(view, flags);
+  // Our people belong to no scene, so the pass skips them: their shadows here, inside its effect Begin / End.
+  for (Person& p : s.people)
+    if (p.e) Slot<ShadowFn>(p.e, 7)(p.e, nullptr, view, flags & 0x800);
+}
+
+}  // namespace
+
+int TypeCount() { return kTypeCount; }
+std::string TypeName(int type) { return kTypes[WrapType(type)].name; }
+
+int Add(const Vec3& at, float facingDeg, int type, std::string* why) {
+  if (Var<int>(addr::GameFlowState) != 6) return *why = "only in free roam", -1;
+  if (static_cast<int>(s.people.size()) >= kMaxPeople) return *why = "20 people at most", -1;
+  Person p;
+  p.type = WrapType(type);
+  p.at = at;
+  p.facingDeg = Wrap180(facingDeg);
+  if (!Build(p, why)) return -1;
+  s.people.push_back(p);
+  return static_cast<int>(s.people.size()) - 1;
 }
 
 int Count() { return static_cast<int>(s.people.size()); }
+int TypeOf(int i) { return i >= 0 && i < Count() ? s.people[i].type : 0; }
+Vec3 PosOf(int i) { return i >= 0 && i < Count() ? s.people[i].at : Vec3{}; }
+float FacingOf(int i) { return i >= 0 && i < Count() ? s.people[i].facingDeg : 0.f; }
+
+void Place(int i, const Vec3& at, float facingDeg) {
+  if (i < 0 || i >= Count() || !s.people[i].e) return;
+  Person& p = s.people[i];
+  p.at = at;
+  p.facingDeg = Wrap180(facingDeg);
+  Pose(p, false);
+}
+
+bool SetType(int i, int type, std::string* why) {
+  if (i < 0 || i >= Count()) return false;
+  Person n = s.people[i];
+  n.e = nullptr;
+  n.type = WrapType(type);
+  Destroy(s.people[i]);  // first: its slots go back to the pools
+  if (Build(n, why)) {
+    s.people[i] = n;
+    return true;
+  }
+  // Back to the old type where it stood (its resources resolved a moment ago)
+  std::string ignored;
+  if (!Build(s.people[i], &ignored)) s.people.erase(s.people.begin() + i);
+  return false;
+}
+
+void Remove(int i) {
+  if (i < 0 || i >= Count()) return;
+  Destroy(s.people[i]);
+  s.people.erase(s.people.begin() + i);
+}
+
+void SetGhost(int i, bool ghost) {
+  if (i < 0 || i >= Count()) return;
+  s.people[i].ghost = ghost;
+  HideFromBodyPass(s.people[i]);
+}
+
+bool HasGhost() {
+  for (const Person& p : s.people)
+    if (p.ghost && p.e) return true;
+  return false;
+}
+
+// As the body pass calls it (0x61D5F6..0x61D5FD): LOD, lighting, then 0x5C5930 queues the strips into the shared
+// texture-bucket lists 0x870D30 / 0x8712F0 (0x5CEB30), which the flush 0x5CF420 draws [checked]. Render3D gives the body
+// pass and the car pass the same view (esi: 0x5CB278, 0x5CB329) and the bodies flags ebx = 0 [checked], so composite's
+// car view serves.
+void SubmitGhosts(void* view) {
+  for (Person& p : s.people)
+    if (p.ghost && p.e)
+      if (uint8_t* wm = At<uint8_t*>(p.e, 0x10)) DrawModel(wm, nullptr, view, 0);
+}
 
 void Clear() {
   // Order [research section 8]: the people (unlinks their WorldModels), the shadow texture pointer (it points into our
   // TPK), our chunks (solids before TPKs: the walker's reverse order), the buffer, then the player's crowd setting.
-  while (!s.people.empty()) RemoveLast();
+  for (Person& p : s.people) Destroy(p);
+  s.people.clear();
   if (s.shadowSet) Var<void*>(kShadowTexture) = nullptr, s.shadowSet = false;
   if (s.loaded) {
     UnloadChunks(s.buf + kLoadBegin, static_cast<int>(kLoadEnd - kLoadBegin));
@@ -255,7 +376,6 @@ void Clear() {
   if (s.buf) VirtualFree(s.buf, 0, MEM_RELEASE), s.buf = nullptr;
   if (s.crowdSaved) Var<int>(kCrowdEnable) = s.crowdWas, s.crowdSaved = false;
   s.reuse = false;
-  s.next = 0;
 }
 
 bool Install() {
