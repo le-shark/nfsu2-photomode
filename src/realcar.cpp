@@ -232,6 +232,41 @@ void MeasureCentre(RealCar& r) {
         r.centreLocal[2]);
 }
 
+float RowsHeadingDeg(const uint8_t* car) {
+  const float* m = reinterpret_cast<const float*>(car + kRows);
+  return std::atan2(m[1], m[0]) * 57.29578f;
+}
+float WrapDegF(float d) {
+  while (d > 180) d -= 360;
+  while (d <= -180) d += 360;
+  return d;
+}
+
+// The teleport takes the centre of gravity (Car+0x60) and a heading, then the game's ground snap settles the car, so
+// where it is drawn (Car+0x50, rows Car+0x90) ends up a little off what a computed centre aims at ([game] 2026-11-08:
+// placed cars a bit off the preview, and shifting when a photo started the cars). So place by measurement: teleport,
+// read the drawn origin and heading back, move the centre and the heading by the error and teleport again, until the
+// drawn pose is within 1 cm and 0.05 deg (3 tries at most). Height and tilt stay the ground snap's.
+void PlaceExact(RealCar& r, const Vec3& origin, float headingDeg, float speedMs) {
+  const float a0 = headingDeg / 57.29578f;
+  const float* d = r.centreLocal;
+  float cx = origin.x + d[0] * std::cos(a0) - d[1] * std::sin(a0);
+  float cy = origin.y + d[0] * std::sin(a0) + d[1] * std::cos(a0);
+  const float cz = origin.z + d[2] + 0.05f;
+  float h = headingDeg, ex = 0, ey = 0, eh = 0;
+  int tries = 0;
+  for (; tries < 3; ++tries) {
+    const float pos[3] = {cx, cy, cz};
+    Teleport(r.car, nullptr, pos, speedMs, HeadingU16(h));
+    const float* o = reinterpret_cast<const float*>(r.car + kPos);
+    ex = origin.x - o[0], ey = origin.y - o[1], eh = WrapDegF(headingDeg - RowsHeadingDeg(r.car));
+    if (std::fabs(ex) < 0.01f && std::fabs(ey) < 0.01f && std::fabs(eh) < 0.05f) break;
+    cx += ex, cy += ey, h += eh;
+  }
+  U2LOG("realcar %d: placed after %d teleports, left off by %.3f %.3f m, %.2f deg", r.slot + 1, tries + (tries < 3),
+        ex, ey, eh);
+}
+
 int FreeSlot() {
   for (int k = 0; k < kSlots; ++k) {
     bool used = false;
@@ -242,7 +277,7 @@ int FreeSlot() {
 }
 }  // namespace
 
-uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg, std::string* why) {
+uint8_t* Create(const void* ride, int skin, const Vec3& origin, float headingDeg, std::string* why) {
   if (!g_installed) return *why = "hooks not installed (see the log)", nullptr;
   if (!InRace()) return *why = "not in a race", nullptr;
   if (World() != g_world) {  // a world we did not see destroyed (the dtor hook missing): forget, never touch
@@ -265,10 +300,9 @@ uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg
     old.car[kDrawn] = 1;
     if (uint8_t* body = At<uint8_t*>(old.car, kBody)) BodyOn(body, nullptr, 1);
     SetMovementMode(old.car, nullptr, kModeParked);
-    const float pos[3] = {centre.x, centre.y, centre.z};
-    Teleport(old.car, nullptr, pos, 0.f, HeadingU16(headingDeg));
     CarSection(old.car, nullptr);
-    MeasureCentre(old);
+    MeasureCentre(old);  // the new model's own offset
+    PlaceExact(old, origin, headingDeg, 0.f);
     U2LOG("realcar %d: reused for a new car (skin %d) heading %.0f", old.slot + 1, skin, headingDeg);
     LogChanges(old);
     return old.car;
@@ -290,7 +324,7 @@ uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg
   // (AddDriver 0x601600). The copied ride keeps the paint slot the loader loaded it with.
   DriverInfo_ctor(r.driver, nullptr, 0x60 + slot, 2, ride, "", -1, 0);
   if (skin) SetCompositeSkin(r.driver + 0x10, nullptr, skin);
-  const float pos[3] = {centre.x, centre.y, centre.z};
+  const float pos[3] = {origin.x, origin.y, origin.z + 0.3f};  // the ground snap settles it; PlaceExact below
   // No sound object of its own (the research's fallback for the racer audio slot; every user of Car+0x968 tests it).
   const int audio = Var<int>(kAudioOn);
   Var<int>(kAudioOn) = 0;
@@ -309,6 +343,7 @@ uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg
   SetMovementMode(r.car, nullptr, kModeParked);  // as 0x606571 for a non-player car outside class 3
   CarSection(r.car, nullptr);
   MeasureCentre(r);
+  PlaceExact(r, origin, headingDeg, 0.f);
   g_cars.push_back(r);
   const float* p = reinterpret_cast<const float*>(r.car + kPos);
   uint8_t* body = At<uint8_t*>(r.car, kBody);
@@ -339,23 +374,21 @@ void SetBeforeWorldDies(void (*fn)()) { g_beforeWorldDies = fn; }
 void Place(uint8_t* car, const Vec3& origin, float headingDeg) {
   RealCar* r = Find(car);
   if (!r) return;
-  // The teleport takes the centre of gravity (Car+0x60): the origin plus the measured offset turned to the new heading
-  // (yaw only; the ground snap settles pitch and roll), a few cm up for the snap.
-  const float a = headingDeg / 57.29578f, ca = std::cos(a), sa = std::sin(a);
-  const float* d = r->centreLocal;
-  const float pos[3] = {origin.x + d[0] * ca - d[1] * sa, origin.y + d[0] * sa + d[1] * ca, origin.z + d[2] + 0.05f};
-  Teleport(r->car, nullptr, pos, 0.f, HeadingU16(headingDeg));
+  PlaceExact(*r, origin, headingDeg, 0.f);
   r->drove = false;
 }
 
 void Turn(uint8_t* car, float headingDeg) {
   RealCar* r = Find(car);
   if (!r) return;
-  // About its own centre of gravity: the teleport puts Car+0x60 back where it is (user 2026-11-08: Heading turned the
-  // car along a curve when it went through the drawn origin and our cg offset).
+  // About its own centre of gravity (user 2026-11-08: Heading turned the car along a curve): the drawn origin that keeps
+  // Car+0x60 where it is at the new heading.
   const float* c = reinterpret_cast<const float*>(r->car + kCentre);
-  const float pos[3] = {c[0], c[1], c[2] + 0.05f};
-  Teleport(r->car, nullptr, pos, 0.f, HeadingU16(headingDeg));
+  const float* o = reinterpret_cast<const float*>(r->car + kPos);
+  const float a = headingDeg / 57.29578f;
+  const float* d = r->centreLocal;
+  const Vec3 origin{c[0] - (d[0] * std::cos(a) - d[1] * std::sin(a)), c[1] - (d[0] * std::sin(a) + d[1] * std::cos(a)), o[2]};
+  PlaceExact(*r, origin, headingDeg, 0.f);
   r->drove = false;
 }
 
@@ -386,10 +419,10 @@ void Kick() {
       U2LOG("realcar %d: not started (no track section loaded under it)", r.slot + 1);
       continue;
     }
-    // From where it is, at the set speed (the teleport sets the velocity and the wheel spin; the mode stays 3).
-    const float* c = reinterpret_cast<const float*>(r.car + kCentre);
-    const float pos[3] = {c[0], c[1], c[2]};
-    Teleport(r.car, nullptr, pos, r.kmh / 3.6f, At<uint16_t>(r.car, kHeading));
+    // From exactly where it is drawn, at the set speed (the teleport sets the velocity and the wheel spin; the mode stays
+    // 3).
+    const float* o = reinterpret_cast<const float*>(r.car + kPos);
+    PlaceExact(r, {o[0], o[1], o[2]}, RowsHeadingDeg(r.car), r.kmh / 3.6f);
     r.drove = true;
     U2LOG("realcar %d: started at %.0f km/h, steer %.1f deg", r.slot + 1, r.kmh, r.steerDeg);
   }

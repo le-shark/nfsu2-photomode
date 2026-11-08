@@ -1519,7 +1519,7 @@ void MatchPlayerSpeed() {
   if (!c || !player) return;
   const float* v = reinterpret_cast<const float*>(player + 0x70);
   const float ms = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-  c->speedKmh = Clamp(std::round(ms * 3.6f), 0.f, 350.f);
+  c->speedKmh = Clamp(ms * 3.6f, 0.f, 350.f);  // exact (user 2026-11-08); the row shows it rounded
   U2LOG("composite: speed matched to the player's %.1f km/h (Car+0x42C %.1f km/h)", ms * 3.6f,
         *reinterpret_cast<const float*>(player + 0x42C) * 3.6f);
   char b[48];

@@ -13,9 +13,9 @@
 
 namespace photomode::realcar {
 
-// A parked real car of `ride` (a RideInfo whose model is in the car loader), its centre of gravity near `centre`
-// (Car+0x60; the ground snap settles it), facing headingDeg (0 = +x, towards +y). Null with a reason when it cannot.
-uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg, std::string* why);
+// A parked real car of `ride` (a RideInfo whose model is in the car loader), drawn with its origin (Car+0x50) at `origin`
+// facing headingDeg (0 = +x, towards +y; the ground snap sets height and tilt). Null with a reason when it cannot.
+uint8_t* Create(const void* ride, int skin, const Vec3& origin, float headingDeg, std::string* why);
 // Taken out of the world for good from Composition's side: hidden and deactivated, but never destroyed mid-race (the
 // game's effects keep pointers to their Car); its model's loader handle is unloaded once the car no longer needs it
 // (reused for another model, or destroyed with the world).

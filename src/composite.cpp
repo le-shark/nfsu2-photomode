@@ -929,23 +929,13 @@ void InstallGhost() {
   U2LOG("composite: ghost pass ready (after the car flush 0x5CB3FD; draws at 0x5CF7C3 / 0x5CF866)");
 }
 
-// The real car's centre of gravity for the pose at c.at / c.headingDeg (t = 0): the stand-in's origin pose plus the
-// rotated cg (Car+0x60 = Car+0x50 + rotate(rows, cg), as UpdateLightOwner), a few cm up for the ground snap.
-bool CentreAt(const Car& c, Vec3* centre) {
-  Pose p;
-  if (!c.spawn || !Compute(c, c.spawn->wheels, 0, &p)) return false;
-  const float* cg = c.spawn->wheels.cg;
-  *centre = p.pos + p.rows[0] * cg[0] + p.rows[1] * cg[1] + p.rows[2] * cg[2] + Vec3{0, 0, 0.05f};
-  return true;
-}
-
 void Realize(Car& c) {
   Spawn& sp = *c.spawn;
   sp.wantReal = false;
-  Vec3 centre;
+  Pose p;
   std::string why;
-  if (!CentreAt(c, &centre)) why = "no pose";
-  else sp.real = realcar::Create(sp.ride, sp.skin, centre, c.headingDeg, &why);
+  if (!Compute(c, sp.wheels, 0, &p)) why = "no pose";
+  else sp.real = realcar::Create(sp.ride, sp.skin, p.pos, c.headingDeg, &why);  // drawn where the preview stood
   if (!sp.real) U2LOG("composite: %s stays draw-only: %s", c.name.c_str(), why.c_str());
 }
 
