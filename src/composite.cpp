@@ -914,11 +914,66 @@ bool g_maskInstalled = false;
 auto WheelMatrices = Fn<void(__fastcall*)(void*, void*, float*, float*, int)>(0x5F6820);
 auto RenderWheels = Fn<void(__fastcall*)(void*, void*, float*, int)>(0x5EC7F0);
 
+// Our stencil bit to 0 over the whole target and nothing else touched: a full-target quad that writes only that bit
+// (a Clear would zero every bit, Daylight's neon marks too). The bit is not reliably 0 at the start of a frame: the
+// post-Present clear (0x5D2C39) clears the auto depth-stencil, not the 2x one. States from a recorded block (PUREDEVICE:
+// nothing can be read back one by one; as overlay.cpp), stream 0 saved by hand (DrawPrimitiveUP resets it).
+IDirect3DStateBlock9* g_maskClearSB = nullptr;
+void MaskClearStates(IDirect3DDevice9* d, DWORD w, DWORD h) {
+  d->SetVertexShader(nullptr);
+  d->SetPixelShader(nullptr);
+  d->SetFVF(D3DFVF_XYZRHW);
+  d->SetTexture(0, nullptr);
+  d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+  d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+  d->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+  d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+  d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+  d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+  d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+  d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+  d->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+  d->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+  d->SetRenderState(D3DRS_STENCILREF, 0);
+  d->SetRenderState(D3DRS_STENCILMASK, 0xFFFFFFFF);
+  d->SetRenderState(D3DRS_STENCILWRITEMASK, kCarMaskBit);
+  d->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+  d->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_REPLACE);
+  d->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_REPLACE);
+  D3DVIEWPORT9 vp{0, 0, w, h, 0, 1};
+  d->SetViewport(&vp);
+}
+void ClearMaskBit(IDirect3DDevice9* d) {
+  IDirect3DSurface9* rt = nullptr;
+  if (FAILED(d->GetRenderTarget(0, &rt)) || !rt) return;
+  D3DSURFACE_DESC desc;
+  const bool ok = SUCCEEDED(rt->GetDesc(&desc));
+  rt->Release();
+  if (!ok) return;
+  if (!g_maskClearSB) {
+    if (FAILED(d->BeginStateBlock())) return;
+    MaskClearStates(d, desc.Width, desc.Height);
+    if (FAILED(d->EndStateBlock(&g_maskClearSB))) return;
+  }
+  IDirect3DVertexBuffer9* vb = nullptr;
+  UINT off = 0, stride = 0;
+  d->GetStreamSource(0, &vb, &off, &stride);
+  if (SUCCEEDED(g_maskClearSB->Capture())) {
+    MaskClearStates(d, desc.Width, desc.Height);
+    const float w = static_cast<float>(desc.Width), h = static_cast<float>(desc.Height);
+    const float q[4][4] = {{-0.5f, -0.5f, 0, 1}, {w - 0.5f, -0.5f, 0, 1}, {-0.5f, h - 0.5f, 0, 1}, {w - 0.5f, h - 0.5f, 0, 1}};
+    d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]);
+    g_maskClearSB->Apply();
+  }
+  d->SetStreamSource(0, vb, off, stride);
+  if (vb) vb->Release();
+}
+
 void MaskPass() {
   uint8_t* car = g_maskCar;
   IDirect3DDevice9* dev = Device();
   if (!car || !dev) return;
-  dev->Clear(0, nullptr, D3DCLEAR_STENCIL, 0, 1.0f, 0);  // no car on screen: no mask, the background everywhere
+  ClearMaskBit(dev);  // no car on screen: no mask, the background everywhere
   if (!g_lastCarView || !At<uint8_t>(car, 0x550)) return;
   uint8_t* cri = At<uint8_t*>(car, 0x554);
   uint8_t* di = At<uint8_t*>(car, 0x14);
@@ -1006,6 +1061,10 @@ void InstallGhost() {
 }  // namespace
 
 void SetMaskCar(uint8_t* car) { g_maskCar = car; }
+void FreeMaskStates() {
+  if (g_maskClearSB) g_maskClearSB->Release();
+  g_maskClearSB = nullptr;
+}
 bool MaskReady() { return g_maskInstalled; }
 
 namespace {

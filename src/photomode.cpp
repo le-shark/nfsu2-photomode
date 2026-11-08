@@ -1193,6 +1193,7 @@ void FreeProbeAndOverlays() {
   g->wmOverlay.Free();
   g->magOverlay.Free();
   g->bgOverlay.Free();
+  composite::FreeMaskStates();
   g->quadOverlay.Free();
 }
 

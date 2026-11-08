@@ -92,11 +92,16 @@ bool InstallDraw();
 void SetDrawState(bool active, float t);
 
 // Magazine Background (user 2026-11-08): each frame `car` (a World Car, or null for none) is drawn once more right after
-// the car flush, into the stencil only: kCarMaskBit set where it covers the screen, whatever stands in front of it; the
-// rest of the stencil cleared. The bit lasts to the end of Render3D (the game's 3D passes set no stencil state:
-// verified-in-binary.md "Depth/stencil"). MaskReady: the pass after the car flush is installed.
-constexpr unsigned kCarMaskBit = 0x80;
+// the car flush, into the stencil only: kCarMaskBit set where it covers the screen, whatever stands in front of it, and
+// cleared everywhere else (that bit only). The bit lasts to the end of Render3D (the game's 3D passes set no stencil
+// state: verified-in-binary.md "Depth/stencil"). MaskReady: the pass after the car flush is installed.
+// Not 0x80: NFSU2Daylight marks night neon with stencil bit 0x80 during the world flush (daylight layers.h kNeonStencil,
+// effects.cpp MarkNeon) and, after Render3D, blooms every pixel with that bit (neonglow.cpp After3D: halo and white-hot
+// core). [game] 2026-11-08 with 0x80 the car's tail lights became white glare blobs at night with Background on, and
+// the stencil Clear the mask pass made wiped the neon marks.
+constexpr unsigned kCarMaskBit = 0x40;
 void SetMaskCar(uint8_t* car);
+void FreeMaskStates();  // its recorded state block: before a device reset and on exit
 bool MaskReady();
 
 // For the length of one Render3D call: every borrowed car drawn at time t. Put back on destruction.

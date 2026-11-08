@@ -160,7 +160,10 @@ void Overlay::DrawRect(IDirect3DDevice9* dev, const Image* img, Rect r, int offX
     dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_EQUAL);
     dev->SetRenderState(D3DRS_STENCILREF, 0);
     dev->SetRenderState(D3DRS_STENCILMASK, stencilBits);
-    dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+    // The car's pixels (failing the test) give the bit back: nothing after us sees it (the FE's 2D poly renderer
+    // tests the stencil after Render3D, 0x5C53F7..0x5C5528).
+    dev->SetRenderState(D3DRS_STENCILWRITEMASK, stencilBits);
+    dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_ZERO);
   }
   r.x -= offX;
   r.y -= offY;
