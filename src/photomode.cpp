@@ -2463,8 +2463,8 @@ void __cdecl FrameDetour() {
 }
 
 // Magazine Background (user 2026-11-08), into the frame just rendered, before its sample is taken: the cover's
-// background over the photo area wherever the stencil has no kCarMaskBit, so only the player's car is left of the scene
-// (composite.h SetMaskCar drew it into the stencil after the car flush, with this frame's camera, jitter and time, so
+// background over the photo area wherever the stencil has no kCarMaskBit, so only the cars are left of the scene (the player's, the racers', Composition's; 2026-11-09)
+// (composite.h SetMask drew them into the stencil after the car flush, with this frame's camera, jitter and time, so
 // every sample, 2x, tile, motion blur and depth-of-field frame cuts out its own car). The target is the whole image at
 // 2x, a tile of it with tiles, else the screen; its depth-stencil is RT0's (the 2x one while 2x renders).
 void DrawBackdrop(IDirect3DDevice9* dev, bool super) {
@@ -2595,9 +2595,9 @@ void __cdecl Render3DDetour() {
   // to the tail of the dynamic light list 0x835850: Render unlinks / re-appends it at 0x620FC3 / 0x62105A).
   const bool backdrop = g->state == State::Capturing ? g->capture.Params().coverBg != 0
                                                      : BackgroundAllowed() && g->coverBg != 0;
-  composite::SetMaskCar(backdrop ? PlayerCar() : nullptr);
+  composite::SetMask(backdrop);
   struct MaskOff {
-    ~MaskOff() { composite::SetMaskCar(nullptr); }
+    ~MaskOff() { composite::SetMask(false); }
   } maskOff;
   if ((super || noMsaa) && (g->frame.sample || g->frame.warm)) {
     g->super.Begin(dev);

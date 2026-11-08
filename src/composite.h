@@ -91,8 +91,9 @@ bool InstallDraw();
 // The exposure time the draw uses this frame, and whether photo mode is open in a race.
 void SetDrawState(bool active, float t);
 
-// Magazine Background (user 2026-11-08): each frame `car` (a World Car, or null for none) is drawn once more right after
-// the car flush, into the stencil only: kCarMaskBit set where it covers the screen, whatever stands in front of it, and
+// Magazine Background (user 2026-11-08, racers and Composition's cars added 2026-11-09): while on, the player's car,
+// every racer and every Composition real car the car pass drew (traffic not) is drawn once more right after the car
+// flush, into the stencil only: kCarMaskBit set where it covers the screen, whatever stands in front of it, and
 // cleared everywhere else (that bit only). The bit lasts to the end of Render3D (the game's 3D passes set no stencil
 // state: verified-in-binary.md "Depth/stencil"). MaskReady: the pass after the car flush is installed.
 // Not 0x80: NFSU2Daylight marks night neon with stencil bit 0x80 during the world flush (daylight layers.h kNeonStencil,
@@ -100,7 +101,7 @@ void SetDrawState(bool active, float t);
 // core). [game] 2026-11-08 with 0x80 the car's tail lights became white glare blobs at night with Background on, and
 // the stencil Clear the mask pass made wiped the neon marks.
 constexpr unsigned kCarMaskBit = 0x40;
-void SetMaskCar(uint8_t* car);
+void SetMask(bool on);
 void FreeMaskStates();  // its recorded state block: before a device reset and on exit
 bool MaskReady();
 

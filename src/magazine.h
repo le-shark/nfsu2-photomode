@@ -49,7 +49,7 @@
 //   the Stuff models are as large as the game draws them.
 // - Background (user 2026-11-08): the game draws its covers in the front end, the car alone over UI_MagazineBack. Our
 //   photo is the whole scene, so the player's car is cut out of it with a second, car-only render into the stencil
-//   (composite.h SetMaskCar) and the background drawn where the stencil is clear (photomode.cpp DrawBackdrop). The
+//   (composite.h SetMask) and the background drawn where the stencil is clear (photomode.cpp DrawBackdrop). The
 //   backgrounds are DXT1, DXT3 or 8-bit; within the window they are opaque but for the last column of the 334-wide ones,
 //   which takes its left neighbour (OpaqueFromLeft).
 #include <cstddef>

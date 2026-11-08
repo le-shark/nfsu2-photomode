@@ -903,13 +903,14 @@ HRESULT __stdcall GhostDpup(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT pc, co
   return d->DrawPrimitiveUP(t, pc, data, stride);
 }
 
-// ---- the Background mask (composite.h SetMaskCar): the car drawn as the car pass draws a World car (0x6317B2..0x631881)
+// ---- the Background mask (composite.h SetMask): each car drawn as the car pass draws a World car (0x6317B2..0x631881)
 // [checked]: skipped unless Car+0x550 (active) and the view's bit in Car+0x5B4 (view id eView+4); wheels from
 // 0x5F6820 thiscall(car; spin+steer[4], steer[4], view id) ret 0xC and 0x5EC7F0 thiscall(car; render wheels[4], view id)
 // ret 8, which write only their outputs (0x5F6849..0x5F6B98, 0x5EC9F4..0x5ECAB0); position / body Car+0x5A0 / +0x560
 // when the view's bit is in Car+0x5B0, else Car+0x50 / +0xD0; then Render 0x620AE0 with the race's arguments, or
 // 0x6162E0 for a traffic DriverInfo (Car+0x14 -> +4 == 3), which the mask does not need (the cover car is the player's).
-uint8_t* g_maskCar = nullptr;
+bool g_maskOn = false;
+bool g_loggedLightOrder = false;
 bool g_maskInstalled = false;
 auto WheelMatrices = Fn<void(__fastcall*)(void*, void*, float*, float*, int)>(0x5F6820);
 auto RenderWheels = Fn<void(__fastcall*)(void*, void*, float*, int)>(0x5EC7F0);
@@ -969,27 +970,88 @@ void ClearMaskBit(IDirect3DDevice9* d) {
   if (vb) vb->Release();
 }
 
-void MaskPass() {
-  uint8_t* car = g_maskCar;
-  IDirect3DDevice9* dev = Device();
-  if (!car || !dev) return;
-  ClearMaskBit(dev);  // no car on screen: no mask, the background everywhere
-  if (!g_lastCarView || !At<uint8_t>(car, 0x550)) return;
+// The dynamic light-pack list 0x835850 (head: +0 first, +4 last; a pack +0 next, +4 prev; the head is the sentinel;
+// 0x48E380 / 0x48E3B0 [checked]). Every Render unlinks its car's pack and appends it again (0x620FC3 / 0x62105A), so
+// the mask's renders would leave the masked cars' packs last; the order decides which packs BuildLightContext still
+// takes when the light count is capped (0x48E3D0 -> 0x48E550; 0x48EF5A). Kept as the car pass left it: the order is
+// read before and the same packs relinked in it after.
+constexpr uintptr_t kLightPackList = 0x835850;
+int ReadLightOrder(uint8_t** out, int max) {
+  auto head = reinterpret_cast<uint8_t*>(kLightPackList);
+  int n = 0;
+  for (uint8_t* p = At<uint8_t*>(head, 0); p && p != head; p = At<uint8_t*>(p, 0))
+    if (n < max) out[n++] = p;
+    else return -1;  // longer than we keep: left alone
+  return n;
+}
+void RestoreLightOrder(uint8_t* const* before, int n) {
+  uint8_t* now[64];
+  const int m = ReadLightOrder(now, 64);
+  bool same = m == n;
+  for (int i = 0; same && i < n; ++i) {
+    bool found = false;
+    for (int k = 0; k < m && !found; ++k) found = now[k] == before[i];
+    same = found;
+  }
+  if (!same) {
+    if (!g_loggedLightOrder) U2LOG("composite: the light list changed during the Background mask (%d -> %d); left as is", n, m);
+    g_loggedLightOrder = true;
+    return;
+  }
+  auto head = reinterpret_cast<uint8_t*>(kLightPackList);
+  uint8_t* prev = head;
+  for (int i = 0; i < n; ++i) {
+    At<uint8_t*>(prev, 0) = before[i];
+    At<uint8_t*>(before[i], 4) = prev;
+    prev = before[i];
+  }
+  At<uint8_t*>(prev, 0) = head;
+  At<uint8_t*>(head, 4) = prev;
+}
+
+// The car pass's own skips for a car in view (0x631782..0x6317C4) [checked]: the view's camera object (eView+0x40)
+// holding it at +0x280, Car+0x550 clear (hidden; Deactivate'd: free-roam racers parked by the race load 0x606560 and
+// Composition's retired cars), 0x60D4F0 cdecl(car, view) non-zero, the view's bit missing from Car+0x5B4.
+using SkipCarFn = int(__cdecl*)(void*, void*);
+const SkipCarFn SkipCar = reinterpret_cast<SkipCarFn>(0x60D4F0);
+
+void MaskCar(uint8_t* car, uint8_t* view, int viewId) {
+  uint8_t* cam = At<uint8_t*>(view, 0x40);
+  if ((cam && At<uint8_t*>(cam, 0x280) == car) || !At<uint8_t>(car, 0x550) || SkipCar(car, view) ||
+      !(At<uint32_t>(car, 0x5B4) & (1u << viewId)))
+    return;
   uint8_t* cri = At<uint8_t*>(car, 0x554);
   uint8_t* di = At<uint8_t*>(car, 0x14);
-  if (!cri || !di || At<int>(di, 4) == 3) return;
-  const int view = At<int>(static_cast<uint8_t*>(g_lastCarView), 4);
-  if (view < 0 || view > 31 || !(At<uint32_t>(car, 0x5B4) & (1u << view))) return;
+  // The player (DriverInfo type 1) and the racers (type 2: race opponents, free-roam encounter racers, Composition's
+  // real cars, realcar.cpp); traffic (type 3) has its own renderer 0x6162E0 (0x631812 -> 0x6318E5) and stays out.
+  if (!cri || !di || (At<int>(di, 4) != 1 && At<int>(di, 4) != 2)) return;
   alignas(16) float spinSteer[64], steer[64], render[64];
-  WheelMatrices(car, nullptr, spinSteer, steer, view);
-  RenderWheels(car, nullptr, render, view);
-  const bool alt = (At<uint32_t>(car, 0x5B0) & (1u << view)) != 0;
-  g_ghostRound = 3;
-  CarRender(cri, nullptr, g_lastCarView, reinterpret_cast<const void*>(kRenderArg2),
+  WheelMatrices(car, nullptr, spinSteer, steer, viewId);
+  RenderWheels(car, nullptr, render, viewId);
+  const bool alt = (At<uint32_t>(car, 0x5B0) & (1u << viewId)) != 0;
+  CarRender(cri, nullptr, view, reinterpret_cast<const void*>(kRenderArg2),
             reinterpret_cast<const float*>(car + (alt ? 0x5A0 : 0x50)), reinterpret_cast<const float*>(car + (alt ? 0x560 : 0xD0)),
             spinSteer, steer, render, 0, 0, 0, Var<int>(kRenderArg11), Var<int>(kRenderArg12));
+}
+
+void MaskPass() {
+  IDirect3DDevice9* dev = Device();
+  if (!g_maskOn || !dev) return;
+  ClearMaskBit(dev);  // no car on screen: no mask, the background everywhere
+  auto* view = static_cast<uint8_t*>(g_lastCarView);
+  auto* list = Var<uint8_t*>(0x890080);  // the World car list the car pass walks: head [0x890080], next = Car+0 (0x631744)
+  if (!view || !list) return;
+  const int viewId = At<int>(view, 4);
+  if (viewId < 0 || viewId > 31) return;
+  uint8_t* order[64];
+  const int nLights = ReadLightOrder(order, 64);
+  g_ghostRound = 3;
+  int n = 0;
+  for (uint8_t* car = At<uint8_t*>(list, 0); car && car != list && n < 99; car = At<uint8_t*>(car, 0), ++n)
+    MaskCar(car, view, viewId);  // all queued, one flush
   Flush();
   g_ghostRound = 0;
+  if (nLights >= 0) RestoreLightOrder(order, nLights);
 }
 
 void __cdecl GhostPass() {
@@ -1060,7 +1122,7 @@ void InstallGhost() {
 
 }  // namespace
 
-void SetMaskCar(uint8_t* car) { g_maskCar = car; }
+void SetMask(bool on) { g_maskOn = on; }
 void FreeMaskStates() {
   if (g_maskClearSB) g_maskClearSB->Release();
   g_maskClearSB = nullptr;
