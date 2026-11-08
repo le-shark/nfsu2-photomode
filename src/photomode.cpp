@@ -75,7 +75,7 @@ enum Row { RowCamera, RowFocal, RowRoll, RowTarget, RowFocusMode, RowFocus, RowA
            RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowDrive, RowComposition, RowTake, RowCount,
            // The Composition screens' rows (never in the main list; RowCount itself means "no row")
            RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading,
-           RowCarRemove, RowEnd };
+           RowCarRemove, RowKeepCars, RowEnd };
 // Which screen the menu shows (SwitchMenu): the main list, Composition, or a car's move mode.
 enum class MenuScreen { Main, Composition, Move };
 
@@ -191,6 +191,7 @@ struct PhotoMode {
   bool captureAfterProbe = false;  // Take Picture before the probe ran: the capture starts after it
   int aspect = 0;               // Aspect Ratio row (frame.h), 0 Native
   bool crop = true;             // Crop to Ratio: the PNG without the bars
+  bool keepCars = false;        // Composition's Keep Cars (user 2026-11-08): placed cars stay after photo mode closes
   grid::Overlay quadOverlay;    // the Aspect Ratio bars and the Grid lines (grid.h)
   // Watermarks (watermark.h): 0 None, 1 NFS-Planet, 2 NFS (both inside the ASI), then the images in the "watermarks" folder.
   int watermark = 0;
@@ -930,6 +931,8 @@ std::vector<int> RowsFor(Scene s) {
   for (int r = 0; r < RowCount; ++r) {
     if (r == RowDrive && !DriveAllowed(s)) continue;
     if (s == Scene::Garage && (r == RowShutter || r == RowFollow || r == RowWheel || r == RowComposition)) continue;
+    // Composition in free roam only (user 2026-11-08: too many unknowns and risks in actual races)
+    if (r == RowComposition && Var<int>(kRaceType) != 0) continue;
     rows.push_back(r);
   }
   return rows;
@@ -1127,6 +1130,7 @@ void StartDrive() {
   g->accum.Reset();
   g->frame = {};
   SetUncapped(false);
+  realcar::Kick();  // Composition's cars with a speed drive off with the world
   U2LOG("drive: on");
 }
 
@@ -1161,6 +1165,8 @@ void FreeProbeAndOverlays() {
   g->quadOverlay.Free();
 }
 
+composite::Car* ChosenCar();  // Composition (below)
+
 // Closed by the player (not by the game pausing or leaving gameplay) after opening from the pause menu: back there.
 void Exit(const char* why, bool byPlayer = false) {
   if (g->state == State::Off) return;
@@ -1170,6 +1176,7 @@ void Exit(const char* why, bool byPlayer = false) {
   if (g->menuScreen != MenuScreen::Main && g->rig.mode != g->modeBeforeComposition)
     g->rig.SetMode(g->modeBeforeComposition, g->anchor);
   g->menuScreen = MenuScreen::Main;
+  const bool wasPlacing = g->placing, wasPlacingNew = g->placingNew;
   g->placing = false;
   if (g->driving) {  // the freeze is set below either way
     g->driving = false;
@@ -1191,7 +1198,14 @@ void Exit(const char* why, bool byPlayer = false) {
   composite::SetDrawState(false, 0);
   if (g->target && composite::IsSpawned(g->target)) g->target = nullptr;
   if (g->rangeCar && composite::IsSpawned(g->rangeCar)) g->rangeCar = nullptr;
-  composite::RemoveSpawned();  // drawn only while open; never left to outlive the race
+  // Composition's cars: gone with photo mode unless Keep Cars (real cars then stay in the world; a car still being placed
+  // is dropped, one being moved stays where it was).
+  if (!g->keepCars) composite::RemoveSpawned();
+  else if (composite::Car* c = ChosenCar(); c && wasPlacing) {
+    if (wasPlacingNew) composite::RemoveSelected();
+    else c->at = g->placingFrom, c->headingDeg = g->placingFromHeading, c->ghost = false;
+  }
+  if (g->keepCars && !InGarage()) composite::Tick();  // the kept real cars shown and driven as set (no Tick while closed)
   crowd::Clear();              // before the world runs again (an NIS must never load while ours is resident)
   mute::Set(false);
   SetFePadInput(true);
@@ -1280,6 +1294,7 @@ void StartCapture() {
     return;
   }
   if (p.sample.tiles > 1) SetCaptureEffects(!p.supersample);
+  if (p.shutterSec > 0) realcar::Kick();  // the world steps through the exposure: Composition's cars drive in it
   if (p.supersample) g->bigAccum.Reset();
   // A 1x photo without shutter is exactly what the preview accumulates: continue from its samples
   // (instant when it has converged). Anything else starts from an empty mean. Not with in-game FSAA (noMsaa): the
@@ -1338,13 +1353,16 @@ int CursorRow();
 constexpr const char* kFooterAdd = "Enter - Add Car    Esc - Back";
 constexpr const char* kFooterSelect = "Enter - Select    Esc - Back";
 constexpr const char* kFooterPlacing = "Enter - Place Car    Esc - Cancel";
-constexpr const char* kFooterMove = "Esc - Back";
+constexpr const char* kFooterBack = "Esc - Back";
 
 const char* FooterText() {
   switch (g->menuScreen) {
     case MenuScreen::Composition:
-      return g->placing ? kFooterPlacing : CursorRow() == RowSelectCar ? kFooterSelect : kFooterAdd;
-    case MenuScreen::Move: return g->placing ? kFooterPlacing : kFooterMove;
+      return g->placing ? kFooterPlacing
+             : CursorRow() == RowSelectCar ? kFooterSelect
+             : CursorRow() == RowKeepCars  ? kFooterBack
+                                           : kFooterAdd;
+    case MenuScreen::Move: return g->placing ? kFooterPlacing : kFooterBack;
     default: return g->padHint ? kFooterPad : kFooterKeys;
   }
 }
@@ -1358,7 +1376,7 @@ void SyncFooter() {
 
 std::vector<int> RowsForScreen() {
   switch (g->menuScreen) {
-    case MenuScreen::Composition: return {RowAddCar, RowSelectCar};
+    case MenuScreen::Composition: return {RowAddCar, RowSelectCar, RowKeepCars};
     case MenuScreen::Move: return {RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading, RowCarRemove};
     default: return RowsFor(g->scene);
   }
@@ -1455,6 +1473,7 @@ void FollowAim() {  // per frame while placing
 void StartMoving() {
   composite::Car* c = ChosenCar();
   if (!c) return;
+  composite::SyncPose(c);  // a real car may have driven or been knocked away since it was placed
   g->placingFrom = c->at;
   g->placingFromHeading = c->headingDeg;
   c->ghost = true;
@@ -1470,6 +1489,7 @@ void FinishPlacing(bool keep) {
   if (!g->placingNew) {  // Move: placed, or back where it stood
     if (c) {
       if (!keep) c->at = g->placingFrom, c->headingDeg = g->placingFromHeading;
+      else composite::PlaceReal(c);  // the real car to the new spot (cancelled: it never left)
       c->ghost = false;
     }
     RestartPreview();
@@ -1481,6 +1501,7 @@ void FinishPlacing(bool keep) {
     composite::RemoveSelected();
   } else if (c) {
     c->ghost = false;
+    composite::MakeReal(c);  // a real game car from here on (now, or once its model has loaded)
     Toast(CarLabel(c) + " placed");
   }
   RestartPreview();
@@ -1529,9 +1550,16 @@ void Adjust(int row, int dir) {
       RestartPreview();
       break;
     case RowSelectCar: SelectNextCar(dir); break;
+    case RowKeepCars: g->keepCars = !g->keepCars; break;
     case RowCarSpeed: if (car) car->speedKmh = Clamp(car->speedKmh + dir * (fine ? 1.f : 10.f), 0.f, 350.f), RestartPreview(); break;
     case RowCarSteer: if (car) car->steerDeg = Clamp(car->steerDeg + dir * (fine ? 0.1f : 1.f), -40.f, 40.f), RestartPreview(); break;
-    case RowCarHeading: if (car) car->headingDeg = composite::WrapDeg(car->headingDeg + dir * (fine ? 1.f : 5.f)), RestartPreview(); break;
+    case RowCarHeading:
+      if (!car) break;
+      composite::SyncPose(car);  // turned where the real car stands now
+      car->headingDeg = composite::WrapDeg(car->headingDeg + dir * (fine ? 1.f : 5.f));
+      composite::PlaceReal(car);
+      RestartPreview();
+      break;
     case RowTarget: CycleTarget(dir); break;
     case RowCamera:
       g->rig.SetMode(g->rig.mode == RigMode::Orbit ? RigMode::Free : RigMode::Orbit, g->anchor);
@@ -1622,8 +1650,8 @@ std::string RowLabel(int row) {
                                         "Shutter Follow", "Resolution", "Aspect Ratio", "Crop to Ratio", "Grid", "Wheel Angle",
                                         "Watermark", "Watermark Pos.",
                                         "Drive", "Composition", "Take Picture"};
-  static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",     "Move",
-                                                 "Speed",   "Steer",      "Heading",   "Remove Car"};
+  static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",      "Move",
+                                                 "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars"};
   if (row >= RowAddCar && row < RowEnd) return comp[row - RowAddCar];
   return row >= 0 && row < RowCount ? names[row] : "";
 }
@@ -1662,6 +1690,7 @@ std::string RowValue(int row) {
     case RowAddCar: return g->placing ? CarLabel(ChosenCar()) : "";
     case RowSelectCar: return g->placing ? "" : CarLabel(ChosenCar());
     case RowCarModel: return CarLabel(ChosenCar());
+    case RowKeepCars: return g->keepCars ? "On" : "Off";
     default: break;
   }
   if (const composite::Car* c = ChosenCar()) {
@@ -1772,27 +1801,6 @@ bool AimGround(Vec3* at) {
 
 void HandleCompositeKeys(float) {
   Input& in = g->input;
-  // Real-car spike (user 2026-11-08): B puts a real game car of the player's model where the camera aims, parked; it
-  // stays after photo mode closes (drive into it) until the race ends. Shift+B removes the last one.
-  if (in.KeyPressed('B') && g->menuScreen != MenuScreen::Main && !g->placing) {
-    char b[64];
-    if (in.KeyDown(VK_SHIFT)) {
-      realcar::RemoveLast();
-      std::snprintf(b, sizeof b, "%d real cars", realcar::Count());
-      Toast(b);
-    } else if (Vec3 at; !AimGround(&at)) {
-      Toast("Aim at the ground to place a car");
-    } else {
-      const CamPose cam = RigPose();
-      std::string why;
-      if (!realcar::Add(at, composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg, &why))
-        Toast(("No real car: " + why).c_str());
-      else {
-        std::snprintf(b, sizeof b, "%d real cars", realcar::Count());
-        Toast(b);
-      }
-    }
-  }
   // Delete: the chosen car, on the Composition screen and in move mode (not while one is being placed)
   if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main && ChosenCar()) RemoveChosen();
   // V, not G: NFSU2 Extra Options binds G to its headlight toggle (Off / Low / High, its INI [Hotkeys] Headlights = 71)
@@ -1942,6 +1950,11 @@ void Tick() {
   if (std::string m = g->capture.TakeMessage(); !m.empty()) Toast(m, 4);
 
   if (g->postExitLog > 0) LogPostExit(dt);
+  // Keep Cars: the game leaves free roam with photo mode closed (also caught by the World dtor hook)
+  if (g->state == State::Off && composite::Count() && GameFlowState() != 6) {
+    U2LOG("composite: left the world (flow %d) with %d kept cars; removed", GameFlowState(), composite::Count());
+    composite::RemoveSpawned();
+  }
   if (g->state == State::Off) {
     if (g->returnToPause > 0) {
       g->returnToPause -= dt;
@@ -2429,7 +2442,14 @@ bool Install() {
   composite::RaiseCarMemory();
   composite::InstallDraw();
   crowd::Install();  // crowd spike: the people's shadows
-  realcar::Install();  // real-car spike (B in Composition)
+  realcar::Install();  // Composition's cars as real game cars (without it they stay draw-only)
+  realcar::SetBeforeWorldDies([] {  // Keep Cars: the race ends with photo mode closed
+    if (!composite::Count()) return;
+    U2LOG("composite: the world ends with %d kept cars; removed", composite::Count());
+    if (g->target && composite::IsSpawned(g->target)) g->target = nullptr;
+    if (g->rangeCar && composite::IsSpawned(g->rangeCar)) g->rangeCar = nullptr;
+    composite::RemoveSpawned();
+  });
   // Optional: without it photo mode still opens with its key.
   if (g->cfg.pauseMenuEntry && !pause::Install()) U2LOG("pause menu: no Photo Mode icon (see above)");
   if (!ok) {

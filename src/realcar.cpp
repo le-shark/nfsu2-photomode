@@ -1,9 +1,10 @@
-// Composition, real-car spike (realcar.h). Every address: docs/research/2026-11-08-composite-real-cars.md (workspace);
-// the ones marked [checked] were re-read with tools/re/u2re.py for this file.
+// Composition's real cars (realcar.h). Every address: docs/research/2026-11-08-composite-real-cars.md (workspace); the
+// ones marked [checked] were re-read with tools/re/u2re.py for this file.
 #include "realcar.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -21,51 +22,120 @@ template <typename F>
 F Fn(uintptr_t a) { return reinterpret_cast<F>(a); }
 template <typename T>
 T& At(uint8_t* p, size_t off) { return *reinterpret_cast<T*>(p + off); }
+template <typename T>
+const T& At(const uint8_t* p, size_t off) { return *reinterpret_cast<const T*>(p + off); }
 
 auto GameMalloc = Fn<void*(__cdecl*)(size_t)>(0x575620);  // ExOpts InGameFunctions.h:11
 auto GameFree = Fn<void(__cdecl*)(void*)>(0x575630);
 // DriverInfo ctor thiscall(number, type, ride*, name, a, b) ret 0x18; the traffic adder passes (0x32 + i, 3, ride,
-// 0x783FE5, -1, 0) (0x4FEA7E..0x4FEA92); the sub-object dtor is the stub 0x4022C0 (0x4FEAC3), so a plain free ends it
-// [checked].
-auto DriverInfo_ctor = Fn<void(__fastcall*)(void*, void*, int, int, void*, const char*, int, int)>(0x6373E0);
-// RidePrepare thiscall(DriverInfo+0x10; isRacer, 1, 1, 1) ret 0x10, as 0x6064A5..0x6064BE [checked].
-auto RidePrepare = Fn<void(__fastcall*)(void*, void*, int, int, int, int)>(0x639CE0);
-// Car ctor thiscall(DriverInfo*, pos*, heading u16, float routeDist) ret 0x10 (0x604260..0x604738). routeDist < 0
-// takes the route position from pos alone (0x5DA3D0; >= 0 goes to 0x5DA410, 0x604395..0x6043BF) [checked].
+// 0x783FE5, -1, 0) (0x4FEA7E..0x4FEA92); it copies the ride into +0x10 (0x413440 at 0x637449); the sub-object dtor is
+// the stub 0x4022C0 (0x4FEAC3), so a plain free ends it [checked].
+auto DriverInfo_ctor = Fn<void(__fastcall*)(void*, void*, int, int, const void*, const char*, int, int)>(0x6373E0);
+// Car ctor thiscall(DriverInfo*, pos*, heading u16, float routeDist) ret 0x10 (0x604260..0x604738); pos -> Car+0x60;
+// routeDist < 0 takes the route position from pos alone (0x5DA3D0; >= 0 goes to 0x5DA410, 0x604395..0x6043BF); its
+// SetRide (0x6046AA) prepares the ride itself [checked].
 auto Car_ctor = Fn<void(__fastcall*)(void*, void*, void*, const void*, int, float)>(0x604260);
-auto Car_dtor = Fn<void(__fastcall*)(void*, void*)>(0x5F44D0);                // plain ret (World dtor 0x5FF732) [checked]
-auto SetMovementMode = Fn<void(__fastcall*)(void*, void*, int)>(0x5F46A0);    // ret 4 (0x606571..0x606573) [checked]
-auto CarSection = Fn<void(__fastcall*)(void*, void*)>(0x5F6CD0);              // plain ret (0x609FF3) [checked]
-auto CarCollider = Fn<void(__fastcall*)(void*, void*, float)>(0x5FBBE0);      // ret 4 (0x60A011..0x60A017) [checked]
+auto Car_dtor = Fn<void(__fastcall*)(void*, void*)>(0x5F44D0);              // plain ret (World dtor 0x5FF732) [checked]
+auto SetMovementMode = Fn<void(__fastcall*)(void*, void*, int)>(0x5F46A0);  // ret 4 (0x606571..0x606573) [checked]
+auto CarSection = Fn<void(__fastcall*)(void*, void*)>(0x5F6CD0);            // plain ret (0x609FF3) [checked]
+auto CarCollider = Fn<void(__fastcall*)(void*, void*, float)>(0x5FBBE0);    // ret 4 (0x60A011..0x60A017) [checked]
+// Teleport thiscall(pos*, speed, heading u16) ret 0xC: saves the mode, SetMovementMode(0), pos -> Car+0x60, heading ->
+// Car+0x40C, steer Car+0x40E = 0, speed -> Car+0x42C, then the old mode again with a new mover (0x5F52C0..0x5F532B)
+// [checked].
+auto Teleport = Fn<void(__fastcall*)(void*, void*, const void*, float, int)>(0x5F52C0);
+// A composite paint slot on a ride, as composite.cpp (SetCompositeSkin 0x61C280, ret 4).
+auto SetCompositeSkin = Fn<void(__fastcall*)(void*, void*, int)>(0x61C280);
 
 constexpr size_t kDriverInfoSize = 0x940, kCarSize = 0x9E0;
 // Car fields: +0x00 / +0x04 World render list links, +0x08 word mirror-table index, +0x14 DriverInfo, +0x28 movement
-// mode, +0x3C collision body, +0x50 position, +0x468 catch-up scale, +0x550 drawn, +0x5C0 track section, +0x968 audio,
-// +0x96C AI reset request (research sections 1.3, 1.4, 5).
-constexpr size_t kIndex = 0x08, kDriver = 0x14, kMode = 0x28, kBody = 0x3C, kPos = 0x50, kRows = 0x90, kCatchUp = 0x468,
-                 kDrawn = 0x550, kSection = 0x5C0, kAudio = 0x968, kReset = 0x96C;
+// mode, +0x30 controller, +0x3C collision body, +0x50 position, +0x60 centre of gravity, +0x90 rows, +0x40C heading u16,
+// +0x42C speed m/s, +0x468 catch-up scale, +0x550 drawn, +0x5C0 track section, +0x968 audio, +0x96C AI reset request
+// (research sections 1.3, 1.4, 5; teleport above).
+constexpr size_t kIndex = 0x08, kDriver = 0x14, kMode = 0x28, kCtrl = 0x30, kBody = 0x3C, kPos = 0x50, kCentre = 0x60,
+                 kRows = 0x90, kHeading = 0x40C, kSpeed = 0x42C, kCatchUp = 0x468, kDrawn = 0x550, kSection = 0x5C0,
+                 kAudio = 0x968, kReset = 0x96C;
+// Controller pedals, read by the mode-3 mover update 0x5AAD90 (research 2026-10-18-mode3-dynamics.md, [checked] there):
+// steer word +0x1E0 (the AI writes degrees x 65536 / 360: fmul 65536.0 [0x784238], then / 360, 0x42201C..0x422050
+// [checked]); gas float +0x20C, handbrake +0x210, brake +0x214 (setters 0x5EB910 / 0x5EB900 / 0x5EB8F0 [checked]); gear
+// request int +0x1E4 (-1 automatic, 1 neutral: the base controller ctor's value; 0x422049 [checked]). Sign: the mode-3
+// tyres add the word to the car's heading bATan(forward) for the front wheels (0x5A3A1F..0x5A3A5A, 2 pi / 65536
+// [0x784240]) [checked], and headings grow towards +y (ctor heading [game] 2026-11-08), so + = left.
+constexpr size_t kSteerWord = 0x1E0, kGear = 0x1E4, kGas = 0x20C, kHandbrake = 0x210, kBrake = 0x214;
 // The audio-on flag the ctor tests before it makes the car's sound object (0x604704..0x604713) [checked].
 constexpr uintptr_t kAudioOn = 0x7FAAA8;
+constexpr int kModeParked = 0, kModePhysics = 3;  // mode 3: the racers' physics (research section 5)
+constexpr int kSlots = 8;                         // Composition places 7 at most
 
 struct RealCar {
   uint8_t* car = nullptr;
   uint8_t* driver = nullptr;
+  int slot = 0;
+  float kmh = 0, steerDeg = 0;
+  bool drove = false;  // held a speed since it was placed: brakes to a stop at speed 0
   int mode = -1, drawn = -1, section = -1, reset = -1;  // last logged
+  DWORD lastSpeedLog = 0;
 };
 std::vector<RealCar> g_cars;
 uint8_t* g_world = nullptr;
 bool g_installed = false;  // both hooks: without them a car of ours would never be updated or cleaned up
+void (*g_beforeWorldDies)() = nullptr;
 
 uint8_t* World() { return Var<uint8_t*>(addr::pWorld); }
+bool InRace() { return Var<int>(addr::GameFlowState) == 6 && World(); }
 
-void LogChanges(RealCar& r, int k) {
+// Our list is the truth until the World dtor hook clears it (the game may null the World pointer first).
+RealCar* Find(const uint8_t* car) {
+  if (!car || !g_world) return nullptr;
+  for (RealCar& r : g_cars)
+    if (r.car == car) return &r;
+  return nullptr;
+}
+
+int HeadingU16(float deg) { return static_cast<int>(std::lround(deg / 360.f * 65536.f)) & 0xFFFF; }
+
+void LogChanges(RealCar& r) {
   const int mode = At<int>(r.car, kMode), drawn = r.car[kDrawn], section = At<int>(r.car, kSection),
             reset = At<int>(r.car, kReset);
   if (mode == r.mode && drawn == r.drawn && section == r.section && reset == r.reset) return;
   const float* p = reinterpret_cast<const float*>(r.car + kPos);
-  U2LOG("realcar %d: mode %d drawn %d section %d reset %d at (%.1f %.1f %.1f)", k + 1, mode, drawn, section, reset,
+  U2LOG("realcar %d: mode %d drawn %d section %d reset %d at (%.1f %.1f %.1f)", r.slot + 1, mode, drawn, section, reset,
         p[0], p[1], p[2]);
   r.mode = mode, r.drawn = drawn, r.section = section, r.reset = reset;
+}
+
+// Physics mode only on a loaded track section: with Car+0x5C0 = 0 the mode switch turns 1 / 3 into 4, the belt, whose
+// mover follows the AI planner (0x5F471E; research section 5).
+bool ToPhysics(RealCar& r) {
+  if (At<int>(r.car, kMode) == kModePhysics) return true;
+  if (!At<int>(r.car, kSection)) return false;
+  SetMovementMode(r.car, nullptr, kModePhysics);
+  return At<int>(r.car, kMode) == kModePhysics;
+}
+
+// The driver: steering angle as set, gas / brake toward the set speed (a P loop with a holding share of gas), automatic
+// gears. Parked cars (speed 0) that never drove keep the controller's zero pedals, as a traffic car woken by a hit.
+void Drive(RealCar& r) {
+  if (At<int>(r.car, kMode) != kModePhysics) return;
+  if (r.kmh <= 0 && !r.drove) return;
+  uint8_t* ctrl = At<uint8_t*>(r.car, kCtrl);
+  if (!ctrl) return;
+  const float target = r.kmh / 3.6f, v = At<float>(r.car, kSpeed), e = target - v;
+  At<int16_t>(ctrl, kSteerWord) = static_cast<int16_t>(std::lround(r.steerDeg * 65536.f / 360.f));
+  At<int>(ctrl, kGear) = -1;
+  At<float>(ctrl, kHandbrake) = 0;
+  if (target <= 0) {
+    At<float>(ctrl, kGas) = 0;
+    At<float>(ctrl, kBrake) = v > 0.3f ? 1.f : 0.f;
+  } else {
+    At<float>(ctrl, kGas) = std::clamp(0.25f + e * 0.25f, 0.f, 1.f);
+    At<float>(ctrl, kBrake) = e < -2.f ? std::clamp(-e * 0.2f, 0.f, 1.f) : 0.f;
+  }
+  const DWORD now = GetTickCount();
+  if (target > 0 && now - r.lastSpeedLog > 2000) {
+    r.lastSpeedLog = now;
+    U2LOG("realcar %d: speed %.0f km/h (holding %.0f), steer %.1f deg, gas %.2f", r.slot + 1, v * 3.6f, r.kmh,
+          r.steerDeg, At<float>(ctrl, kGas));
+  }
 }
 
 // World update 0x5F0F00 thiscall(World, dt) ret 4 (0x5F0F6C), called once per world update at 0x60A032, after the
@@ -79,12 +149,13 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
     for (RealCar& r : g_cars) {
       CarSection(r.car, nullptr);
       CarCollider(r.car, nullptr, dt);
+      Drive(r);
     }
   oWorldUpdate(world, edx, dt);
   if (ours)
-    for (size_t k = 0; k < g_cars.size(); ++k) {
-      CarSection(g_cars[k].car, nullptr);
-      LogChanges(g_cars[k], static_cast<int>(k));
+    for (RealCar& r : g_cars) {
+      CarSection(r.car, nullptr);
+      LogChanges(r);
     }
 }
 
@@ -93,6 +164,9 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
 using WorldDtorFn = void(__fastcall*)(void*, void*);
 WorldDtorFn oWorldDtor;
 void __fastcall WorldDtorDetour(void* world, void* edx) {
+  // Composition tears down while the world, the car loader and the FE list are still whole (its cars kept after photo
+  // mode closed); whatever is left the game destroys below.
+  if (world == g_world && g_beforeWorldDies) g_beforeWorldDies();
   oWorldDtor(world, edx);
   if (world != g_world) return;
   if (!g_cars.empty()) U2LOG("realcar: world destroyed with %zu real cars (the game destroyed them)", g_cars.size());
@@ -101,59 +175,49 @@ void __fastcall WorldDtorDetour(void* world, void* edx) {
   g_world = nullptr;
 }
 
-void Destroy(RealCar& r) {
-  // Unlink from the World render list as the World dtor does (0x5FF726..0x5FF72D), then dtor and free.
-  uint8_t* next = At<uint8_t*>(r.car, 0);
-  uint8_t* prev = At<uint8_t*>(r.car, 4);
-  At<uint8_t*>(prev, 0) = next;
-  At<uint8_t*>(next, 4) = prev;
-  Car_dtor(r.car, nullptr);
-  GameFree(r.car);
-  GameFree(r.driver);
-  r.car = r.driver = nullptr;
+int FreeSlot() {
+  for (int k = 0; k < kSlots; ++k) {
+    bool used = false;
+    for (const RealCar& r : g_cars) used |= r.slot == k;
+    if (!used) return k;
+  }
+  return -1;
 }
-
-bool InRace() { return Var<int>(addr::GameFlowState) == 6 && World(); }
 }  // namespace
 
-bool Add(const Vec3& at, float headingDeg, std::string* why) {
-  if (!g_installed) return *why = "hooks not installed (see the log)", false;
-  if (!InRace()) return *why = "not in a race", false;
+uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg, std::string* why) {
+  if (!g_installed) return *why = "hooks not installed (see the log)", nullptr;
+  if (!InRace()) return *why = "not in a race", nullptr;
   if (World() != g_world) {  // a world we did not see destroyed (the dtor hook missing): forget, never touch
     if (!g_cars.empty()) U2LOG("realcar: new world, %zu real cars forgotten", g_cars.size());
     g_cars.clear();
     g_world = World();
   }
-  uint8_t* player = PlayerCar();
-  uint8_t* pdi = player ? At<uint8_t*>(player, kDriver) : nullptr;
-  if (!pdi) return *why = "no player car", false;
-  if (g_cars.size() >= 6) return *why = "6 real cars at most (spike)", false;
-  const int k = static_cast<int>(g_cars.size());
-
+  const int slot = FreeSlot();
+  if (slot < 0) return *why = "no free slot", nullptr;
   RealCar r;
+  r.slot = slot;
   r.driver = static_cast<uint8_t*>(GameMalloc(kDriverInfoSize));
   r.car = static_cast<uint8_t*>(GameMalloc(kCarSize));
   if (!r.driver || !r.car) {
     if (r.driver) GameFree(r.driver);
     if (r.car) GameFree(r.car);
-    return *why = "out of memory", false;
+    return *why = "out of memory", nullptr;
   }
   std::memset(r.driver, 0, kDriverInfoSize);
   std::memset(r.car, 0, kCarSize);
-  // Type 2 (a racer's car kind: racer physics, no traffic hooks in the dtor, 0x5F45FD), the player's own ride (its
-  // model is loaded), never added to the driver list (AddDriver 0x601600).
-  DriverInfo_ctor(r.driver, nullptr, 0x60 + k, 2, pdi + 0x10, "", -1, 0);
-  RidePrepare(r.driver + 0x10, nullptr, 1, 1, 1, 1);
-  const float pos[3] = {at.x, at.y, at.z + 0.3f};  // the ctor's ground snap (0x5F5010) settles it
-  const int heading = static_cast<int>(std::lround(headingDeg / 360.f * 65536.f)) & 0xFFFF;  // [INF] same as Car+0x40E
-  // Spike: no sound object of its own (the research's fallback for the racer audio slot; every user of Car+0x968 tests
-  // it for null).
+  // Type 2 (a racer's car kind: racer physics, no traffic call in the dtor, 0x5F45FD), never added to the driver list
+  // (AddDriver 0x601600). The copied ride keeps the paint slot the loader loaded it with.
+  DriverInfo_ctor(r.driver, nullptr, 0x60 + slot, 2, ride, "", -1, 0);
+  if (skin) SetCompositeSkin(r.driver + 0x10, nullptr, skin);
+  const float pos[3] = {centre.x, centre.y, centre.z};
+  // No sound object of its own (the research's fallback for the racer audio slot; every user of Car+0x968 tests it).
   const int audio = Var<int>(kAudioOn);
   Var<int>(kAudioOn) = 0;
-  Car_ctor(r.car, nullptr, r.driver, pos, heading, -1.f);
+  Car_ctor(r.car, nullptr, r.driver, pos, HeadingU16(headingDeg), -1.f);
   Var<int>(kAudioOn) = audio;
-  // A mirror-table index no array car uses (0..21, write-only tables 0x89CCF8 + n * 0x58), the catch-up scale 1.
-  At<uint16_t>(r.car, kIndex) = static_cast<uint16_t>(21 - k);
+  // A mirror-table index (0..21, write-only tables 0x89CCF8 + n * 0x58), the catch-up scale 1.
+  At<uint16_t>(r.car, kIndex) = static_cast<uint16_t>(21 - slot);
   At<float>(r.car, kCatchUp) = 1.f;
   // Linked at the World render list tail, as 0x606578..0x60658C [checked]; not into the car array.
   uint8_t* w = World();
@@ -162,38 +226,88 @@ bool Add(const Vec3& at, float headingDeg, std::string* why) {
   At<uint8_t*>(w, 4) = r.car;
   At<uint8_t*>(r.car, 0) = w;
   At<uint8_t*>(r.car, 4) = tail;
-  SetMovementMode(r.car, nullptr, 0);  // parked, as 0x606571 for a non-player car outside class 3
+  SetMovementMode(r.car, nullptr, kModeParked);  // as 0x606571 for a non-player car outside class 3
   g_cars.push_back(r);
-
   const float* p = reinterpret_cast<const float*>(r.car + kPos);
-  const float* f = reinterpret_cast<const float*>(r.car + kRows);
   uint8_t* body = At<uint8_t*>(r.car, kBody);
-  U2LOG("realcar %d: car %p driver %p body %p (index %u) audio %p heading %.0f (u16 %d) -> fwd (%.2f %.2f) at "
-        "(%.1f %.1f %.1f), asked (%.1f %.1f %.1f)",
-        k + 1, r.car, r.driver, body, body ? At<uint16_t>(body, 0x14) : 0u, At<void*>(r.car, kAudio), headingDeg,
-        heading, f[0], f[1], p[0], p[1], p[2], at.x, at.y, at.z);
-  LogChanges(g_cars.back(), k);
+  U2LOG("realcar %d: car %p driver %p body %p audio %p heading %.0f at (%.1f %.1f %.1f) skin %d", slot + 1, r.car,
+        r.driver, body, At<void*>(r.car, kAudio), headingDeg, p[0], p[1], p[2], skin);
+  LogChanges(g_cars.back());
+  return r.car;
+}
+
+void Destroy(uint8_t* car) {
+  RealCar* r = Find(car);
+  if (!r) return;
+  // Unlink from the World render list as the World dtor does (0x5FF726..0x5FF72D), then dtor and free.
+  uint8_t* next = At<uint8_t*>(r->car, 0);
+  uint8_t* prev = At<uint8_t*>(r->car, 4);
+  At<uint8_t*>(prev, 0) = next;
+  At<uint8_t*>(next, 4) = prev;
+  Car_dtor(r->car, nullptr);
+  GameFree(r->car);
+  GameFree(r->driver);
+  U2LOG("realcar %d: removed", r->slot + 1);
+  g_cars.erase(g_cars.begin() + (r - g_cars.data()));
+}
+
+bool Alive(const uint8_t* car) { return Find(car) != nullptr; }
+void SetBeforeWorldDies(void (*fn)()) { g_beforeWorldDies = fn; }
+
+void Place(uint8_t* car, const Vec3& centre, float headingDeg) {
+  RealCar* r = Find(car);
+  if (!r) return;
+  const float pos[3] = {centre.x, centre.y, centre.z};
+  Teleport(r->car, nullptr, pos, 0.f, HeadingU16(headingDeg));
+  r->drove = false;
+}
+
+void SetShown(uint8_t* car, bool shown) {
+  if (RealCar* r = Find(car)) r->car[kDrawn] = shown ? 1 : 0;
+}
+
+void SetDrive(uint8_t* car, float kmh, float steerDeg) {
+  if (RealCar* r = Find(car)) r->kmh = kmh, r->steerDeg = steerDeg;
+}
+
+void Kick() {
+  if (!g_world || World() != g_world) return;
+  for (RealCar& r : g_cars) {
+    if (r.kmh <= 0 || !r.car[kDrawn]) continue;
+    if (!ToPhysics(r)) {
+      U2LOG("realcar %d: not started (no track section loaded under it)", r.slot + 1);
+      continue;
+    }
+    // From where it is, at the set speed (the teleport sets the velocity and the wheel spin; the mode stays 3).
+    const float* c = reinterpret_cast<const float*>(r.car + kCentre);
+    const float pos[3] = {c[0], c[1], c[2]};
+    Teleport(r.car, nullptr, pos, r.kmh / 3.6f, At<uint16_t>(r.car, kHeading));
+    r.drove = true;
+    U2LOG("realcar %d: started at %.0f km/h, steer %.1f deg", r.slot + 1, r.kmh, r.steerDeg);
+  }
+}
+
+bool Pose(const uint8_t* car, Vec3* pos, Vec3 rows[3]) {
+  const RealCar* r = Find(car);
+  if (!r) return false;
+  const float* p = reinterpret_cast<const float*>(r->car + kPos);
+  const float* m = reinterpret_cast<const float*>(r->car + kRows);
+  *pos = {p[0], p[1], p[2]};
+  for (int k = 0; k < 3; ++k) rows[k] = {m[k * 4], m[k * 4 + 1], m[k * 4 + 2]};
   return true;
 }
 
-void RemoveLast() {
-  if (g_cars.empty() || World() != g_world || !InRace()) return;
-  Destroy(g_cars.back());
-  g_cars.pop_back();
-  U2LOG("realcar: removed, %zu left", g_cars.size());
+float HeadingDeg(const uint8_t* car) {
+  Vec3 p, rows[3];
+  if (!Pose(car, &p, rows)) return 0;
+  return std::atan2(rows[0].y, rows[0].x) * 57.29578f;
 }
-
-void RemoveAll() {
-  while (!g_cars.empty() && World() == g_world && InRace()) RemoveLast();
-}
-
-int Count() { return static_cast<int>(g_cars.size()); }
 
 bool Install() {
   // Entry bytes from u2re: mov eax, [0x86B4C8]; sub esp, 0x2D8 / push -1; push 0x779E4D.
   if (!hook::EntryIs(0x5F0F00, "\xA1\xC8\xB4\x86\x00\x81\xEC\xD8\x02\x00\x00", 11) ||
       !hook::EntryIs(0x5FF6F0, "\x6A\xFF\x68\x4D\x9E\x77\x00", 7)) {
-    U2LOG("realcar: world update / World dtor entry bytes differ (another mod?); no real cars");
+    U2LOG("realcar: world update / World dtor entry bytes differ (another mod?); Composition cars stay draw-only");
     return false;
   }
   g_installed = hook::Create(0x5F0F00, &WorldUpdateDetour, &oWorldUpdate, "world update (real cars)") &&

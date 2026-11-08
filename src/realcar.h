@@ -1,23 +1,40 @@
 #pragma once
-// Composition, real-car spike (user 2026-11-08: spawned cars should collide like real cars). A real game Car built
-// mid-session with the game's own constructor, the way the race load builds racers (0x606480), kept out of the World
-// car array and the driver list (no traffic, AI, HUD or results), with the constructor's empty driver (class 0, no AI).
-// Parked in mode 0 it is kinematic until something hits it; the game's own hit notice then wakes it into full physics,
-// as with traffic. Recipe and every address: docs/research/2026-11-08-composite-real-cars.md (workspace).
+// Composition's cars as real game Cars (user 2026-11-08: they must collide, drive and steer like real cars). Each is
+// built mid-session with the game's own constructor, the way the race load builds racers (0x606480), kept out of the
+// World car array and the driver list (no traffic, AI, HUD or results), with the constructor's empty driver (class 0,
+// no AI). Parked (mode 0) it is kinematic until something hits it; the game's own hit notice then wakes it into full
+// physics, as with traffic. Driven, our code holds its speed and steering angle through its controller each world
+// update. Recipe and every address: docs/research/2026-11-08-composite-real-cars.md (workspace); the first car of the
+// player's own model confirmed in game 2026-11-08.
+#include <cstdint>
 #include <string>
 
 #include "follow.h"
 
 namespace photomode::realcar {
 
-// A real car of the player's own model (already loaded), parked at `at` facing headingDeg (0 = +x, towards +y).
-// False with a reason when it cannot (not in a race, no player car).
-bool Add(const Vec3& at, float headingDeg, std::string* why);
-void RemoveLast();
-void RemoveAll();
-int Count();
-// The world-update hook (our cars' per-frame duties, which the World car array loop does for its own) and the World
-// destructor hook (our blocks freed after the game destroys the cars). False when an entry is not the game's.
+// A parked real car of `ride` (a RideInfo whose model is in the car loader), its centre of gravity at `centre` (Car+0x60,
+// the ground snap settles it), facing headingDeg (0 = +x, towards +y). Null with a reason when it cannot.
+uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg, std::string* why);
+void Destroy(uint8_t* car);
+// False once the game destroyed it with its world, or after Destroy.
+bool Alive(const uint8_t* car);
+// Called at the start of the World destructor (track unload), before the game destroys the cars.
+void SetBeforeWorldDies(void (*fn)());
+// Teleport: the centre of gravity at `centre`, facing headingDeg, at rest; its movement mode stays.
+void Place(uint8_t* car, const Vec3& centre, float headingDeg);
+void SetShown(uint8_t* car, bool shown);
+// What its driver holds while the world runs: speed (0 = parked: no pedals; a car that drove brakes to a stop) and the
+// front wheels' angle (+ = left).
+void SetDrive(uint8_t* car, float kmh, float steerDeg);
+// The world is about to run (Drive, an exposure with a shutter): every car with a speed starts at it, from where it is.
+void Kick();
+// Its pose as the car pass draws it: Car+0x50 position, Car+0x90 rows (row 0 forward).
+bool Pose(const uint8_t* car, Vec3* pos, Vec3 rows[3]);
+float HeadingDeg(const uint8_t* car);
+// The world-update hook (our cars' per-frame duties, which the World car array loop does for its own, and the drivers)
+// and the World destructor hook (our blocks freed after the game destroys the cars). False when an entry is not the
+// game's; Create then refuses.
 bool Install();
 
 }  // namespace photomode::realcar

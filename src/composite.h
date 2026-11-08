@@ -10,7 +10,8 @@
 // - Spawned: any car of the player's (My Cars, career, then the stock cars), loaded with the game's car loader into a
 //   render-only car of our own (a FrontEndRenderingCar: a CarRenderInfo without a Car, as the garage platform), and
 //   drawn by us in the race's car pass with the race's own argument list, at our pose, with wheel matrices we build
-//   with the game's rotation helpers. No simulation, no AI, no collision.
+//   with the game's rotation helpers. No simulation, no AI, no collision. Composition then turns a placed one into a
+//   real game Car (MakeReal below).
 #include <cstdint>
 #include <string>
 
@@ -64,6 +65,16 @@ bool Contains(const uint8_t* car);
 bool IsSpawned(const uint8_t* car);
 // The drawn pose at time t (seconds since the shutter opened; 0 outside an exposure), for the camera, focus and tags.
 bool PoseAt(const uint8_t* car, float t, CarPose* out);
+// Composition (user 2026-11-08): a placed spawned car becomes a real game Car of its model (realcar.h), now or once the
+// model has loaded; the stand-in is then only the see-through preview (ghost) while it is placed or moved. A new model
+// rebuilds it where it stands. Its speed and steering (Car::speedKmh / steerDeg) are what its driver holds whenever the
+// world runs.
+void MakeReal(Car* c);
+bool IsReal(const Car* c);
+// c->at / c->headingDeg from where the real car is now (it may have driven or been knocked away).
+void SyncPose(Car* c);
+// The real car to c->at / c->headingDeg, at rest (teleport).
+void PlaceReal(Car* c);
 // Status for the toast: "loading", "ready", "failed: ..."
 std::string StateText(const Car& c);
 

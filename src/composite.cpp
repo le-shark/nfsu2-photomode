@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "composite_math.h"
+#include "realcar.h"
 #include "u2sdk/game.h"
 #include "u2sdk/hook.h"
 #include "u2sdk/log.h"
@@ -340,6 +341,11 @@ struct Spawn {
   alignas(16) float body[16];
   alignas(16) float spinSteer[4][16];
   alignas(16) float steer[4][16];
+  // Composition (user 2026-11-08): once placed, the car is a real game Car of this ride (realcar.h); the stand-in above
+  // is then drawn only as the see-through preview while it is being placed or moved. wantReal: build it once the model
+  // has loaded (placed, or a new model for a placed car).
+  uint8_t* real = nullptr;
+  bool wantReal = false;
 };
 
 namespace {
@@ -489,6 +495,8 @@ void UnlinkLights(Spawn& sp) {
 void FreeSpawn(Car& c) {
   Spawn* sp = c.spawn;
   if (!sp) return;
+  if (sp->real) realcar::Destroy(sp->real);  // before its model is unloaded (no-op once the world destroyed it)
+  sp->real = nullptr;
   if (sp->fe) {
     UnlinkLights(*sp);  // before the CarRenderInfo that holds the pack goes
     if (At<void*>(sp->fe, kFeCri)) FECar_ReInit(sp->fe, nullptr, nullptr);  // deletes the CarRenderInfo (0x63A687)
@@ -710,6 +718,10 @@ bool Drawable(const Car& c) {
   return c.kind == Kind::Spawned && c.spawn && c.spawn->state == SpawnState::Ready && c.spawn->fe &&
          At<void*>(c.spawn->fe, kFeCri) && c.spawn->standin;
 }
+bool HasReal(const Car& c) { return c.spawn && c.spawn->real && realcar::Alive(c.spawn->real); }
+// The stand-in in the car pass, reflection and flares: only while no real car stands for it (the ghost draws in its own
+// pass).
+bool DrawStandin(const Car& c) { return Drawable(c) && !c.ghost && !HasReal(c); }
 
 // Once per frame, before the first of our draws (the road reflection 0x631250 runs at 0x5CAB6C, before the car pass at
 // 0x5CB32A): each spawned car's pose at the frame's time into its stand-in, its wheels, its lights (0x60F550).
@@ -748,7 +760,7 @@ void __cdecl CarPassDetour(void* view) {
   if (!Active()) return;
   PrepareFrame();
   for (Car& c : s.cars) {
-    if (!Drawable(c) || c.ghost) continue;  // the ghost draws in its own pass (GhostFlushDetour)
+    if (!DrawStandin(c)) continue;  // the ghost draws in its own pass (GhostPass), a real car in the game's
     Spawn& sp = *c.spawn;
     RenderSpawned(sp, view, reinterpret_cast<float*>(sp.standin + 0xD0), 0, 0, 0, Var<int>(kRenderArg11),
                   Var<int>(kRenderArg12));
@@ -772,7 +784,7 @@ void __cdecl ReflectionDetour(void* view) {
   if (!Active() || !Var<int>(0x8026CC) || !Var<int>(0x8026C8)) return;
   PrepareFrame();
   for (Car& c : s.cars) {
-    if (!Drawable(c) || c.ghost) continue;  // no full-strength reflection of a see-through car
+    if (!DrawStandin(c)) continue;  // no full-strength reflection of a see-through car
     Spawn& sp = *c.spawn;
     std::memcpy(g_mirror, sp.standin + 0xD0, sizeof g_mirror);
     g_mirror[8] = -g_mirror[8], g_mirror[9] = -g_mirror[9], g_mirror[10] = -g_mirror[10];
@@ -792,7 +804,7 @@ void __cdecl FlaresDetour(void* view, int type) {
   if (!Active() || !Var<int>(0x8026C8) || !Var<int>(0x7F3D40) || !Var<int>(0x870CE4)) return;
   PrepareFrame();
   for (Car& c : s.cars) {
-    if (!Drawable(c) || c.ghost) continue;  // the flares would glare at full strength
+    if (!DrawStandin(c)) continue;  // the flares would glare at full strength
     Spawn& sp = *c.spawn;
     uint8_t* cri = At<uint8_t*>(sp.fe, kFeCri);
     uint8_t* S = sp.standin;
@@ -914,6 +926,34 @@ void InstallGhost() {
   mem::WriteBytes(kAfterCarFlush, b, sizeof b);
   U2LOG("composite: ghost pass ready (after the car flush 0x5CB3FD; draws at 0x5CF7C3 / 0x5CF866)");
 }
+
+// The real car's centre of gravity for the pose at c.at / c.headingDeg (t = 0): the stand-in's origin pose plus the
+// rotated cg (Car+0x60 = Car+0x50 + rotate(rows, cg), as UpdateLightOwner), a few cm up for the ground snap.
+bool CentreAt(const Car& c, Vec3* centre) {
+  Pose p;
+  if (!c.spawn || !Compute(c, c.spawn->wheels, 0, &p)) return false;
+  const float* cg = c.spawn->wheels.cg;
+  *centre = p.pos + p.rows[0] * cg[0] + p.rows[1] * cg[1] + p.rows[2] * cg[2] + Vec3{0, 0, 0.05f};
+  return true;
+}
+
+void Realize(Car& c) {
+  Spawn& sp = *c.spawn;
+  sp.wantReal = false;
+  Vec3 centre;
+  std::string why;
+  if (!CentreAt(c, &centre)) why = "no pose";
+  else sp.real = realcar::Create(sp.ride, sp.skin, centre, c.headingDeg, &why);
+  if (!sp.real) U2LOG("composite: %s stays draw-only: %s", c.name.c_str(), why.c_str());
+}
+
+// c.at / c.headingDeg from where the real car is now (driven, knocked away): its origin back down to the ground point.
+void SyncFromReal(Car& c) {
+  Vec3 pos, rows[3];
+  if (!HasReal(c) || !realcar::Pose(c.spawn->real, &pos, rows)) return;
+  c.at = pos - rows[2] * c.spawn->wheels.originHeight;
+  c.headingDeg = WrapDeg(realcar::HeadingDeg(c.spawn->real));
+}
 }  // namespace
 
 void SyncWorld() {
@@ -930,6 +970,11 @@ void Tick() {
   for (Car& c : s.cars) {
     if (c.kind != Kind::Spawned || !c.spawn) continue;
     Spawn& sp = *c.spawn;
+    if (sp.state == SpawnState::Ready && sp.wantReal && !HasReal(c)) Realize(c);
+    if (HasReal(c)) {
+      realcar::SetShown(sp.real, !c.ghost);
+      realcar::SetDrive(sp.real, c.speedKmh, c.steerDeg);
+    }
     if (sp.state == SpawnState::Waiting) StartLoad(c);
     else if (sp.state == SpawnState::Loading) {
       if (Loader_IsLoaded(kLoader, nullptr, sp.handle)) FinishLoad(c);
@@ -1086,6 +1131,13 @@ void CycleModel(int dir) {
   if (!c || c->kind != Kind::Spawned || !c->spawn) return;
   Spawn& sp = *c->spawn;
   const int model = sp.model + dir;
+  // A placed car: the new model stands where the old one is now, rebuilt once it has loaded (Tick).
+  if (HasReal(*c)) {
+    SyncFromReal(*c);
+    sp.wantReal = true;
+  }
+  if (sp.real) realcar::Destroy(sp.real);
+  sp.real = nullptr;
   // Drop the old car (its render info, then the ride) and load the next one into the same slot.
   if (sp.standin) At<void*>(sp.standin, kCri) = nullptr;
   if (sp.fe) {
@@ -1135,6 +1187,11 @@ bool PoseAt(const uint8_t* car, float t, CarPose* out) {
   if (!car) return false;
   for (const Car& c : s.cars) {
     if (c.car != car) continue;
+    if (HasReal(c) && !c.ghost) {  // where the real car is
+      if (!realcar::Pose(c.spawn->real, &out->pos, out->axis)) return false;
+      CriLocalBox(At<uint8_t*>(c.spawn->fe, kFeCri), &out->boxMin, &out->boxMax);
+      return true;
+    }
     Pose p;
     if (!Compute(c, t, &p)) return false;
     out->pos = p.pos;
@@ -1144,6 +1201,24 @@ bool PoseAt(const uint8_t* car, float t, CarPose* out) {
     return true;
   }
   return false;
+}
+
+void MakeReal(Car* c) {
+  if (!c || c->kind != Kind::Spawned || !c->spawn || HasReal(*c)) return;
+  c->spawn->wantReal = true;
+  if (c->spawn->state == SpawnState::Ready) Realize(*c);
+}
+
+bool IsReal(const Car* c) { return c && HasReal(*c); }
+
+void SyncPose(Car* c) {
+  if (c) SyncFromReal(*c);
+}
+
+void PlaceReal(Car* c) {
+  Vec3 centre;
+  if (!c || !HasReal(*c) || !CentreAt(*c, &centre)) return;
+  realcar::Place(c->spawn->real, centre, c->headingDeg);
 }
 
 std::string StateText(const Car& c) {
