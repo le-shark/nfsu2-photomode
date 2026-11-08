@@ -13,16 +13,19 @@
 
 namespace photomode::realcar {
 
-// A parked real car of `ride` (a RideInfo whose model is in the car loader), its centre of gravity at `centre` (Car+0x60,
-// the ground snap settles it), facing headingDeg (0 = +x, towards +y). Null with a reason when it cannot.
+// A parked real car of `ride` (a RideInfo whose model is in the car loader), its centre of gravity near `centre`
+// (Car+0x60; the ground snap settles it), facing headingDeg (0 = +x, towards +y). Null with a reason when it cannot.
 uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg, std::string* why);
 void Destroy(uint8_t* car);
 // False once the game destroyed it with its world, or after Destroy.
 bool Alive(const uint8_t* car);
 // Called at the start of the World destructor (track unload), before the game destroys the cars.
 void SetBeforeWorldDies(void (*fn)());
-// Teleport: the centre of gravity at `centre`, facing headingDeg, at rest; its movement mode stays.
-void Place(uint8_t* car, const Vec3& centre, float headingDeg);
+// Teleport, at rest, its movement mode kept: its drawn origin (Car+0x50) to `origin` facing headingDeg (the ground snap
+// settles it).
+void Place(uint8_t* car, const Vec3& origin, float headingDeg);
+// Teleport, at rest: turned to headingDeg about its own centre of gravity.
+void Turn(uint8_t* car, float headingDeg);
 void SetShown(uint8_t* car, bool shown);
 // What its driver holds while the world runs: speed (0 = parked: no pedals; a car that drove brakes to a stop) and the
 // front wheels' angle (+ = left).

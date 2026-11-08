@@ -1555,9 +1555,8 @@ void Adjust(int row, int dir) {
     case RowCarSteer: if (car) car->steerDeg = Clamp(car->steerDeg + dir * (fine ? 0.1f : 1.f), -40.f, 40.f), RestartPreview(); break;
     case RowCarHeading:
       if (!car) break;
-      composite::SyncPose(car);  // turned where the real car stands now
-      car->headingDeg = composite::WrapDeg(car->headingDeg + dir * (fine ? 1.f : 5.f));
-      composite::PlaceReal(car);
+      if (composite::IsReal(car)) composite::TurnReal(car, dir * (fine ? 1.f : 5.f));  // about its own centre
+      else car->headingDeg = composite::WrapDeg(car->headingDeg + dir * (fine ? 1.f : 5.f));
       RestartPreview();
       break;
     case RowTarget: CycleTarget(dir); break;

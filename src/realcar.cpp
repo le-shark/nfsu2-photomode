@@ -37,6 +37,10 @@ auto DriverInfo_ctor = Fn<void(__fastcall*)(void*, void*, int, int, const void*,
 auto Car_ctor = Fn<void(__fastcall*)(void*, void*, void*, const void*, int, float)>(0x604260);
 auto Car_dtor = Fn<void(__fastcall*)(void*, void*)>(0x5F44D0);              // plain ret (World dtor 0x5FF732) [checked]
 auto SetMovementMode = Fn<void(__fastcall*)(void*, void*, int)>(0x5F46A0);  // ret 4 (0x606571..0x606573) [checked]
+// The car's track section: 0x5F6CD0 writes byte Car+0x5C0 (0x5F6CEB..0x5F6D00) [checked]; only the world update calls it,
+// so a car built in the frozen photo-mode world has none until the world runs ([game] 2026-11-08: "not started (no track
+// section loaded under it)" at the first exposure, section 1 one update later). Called at once after the ctor and
+// before a start.
 auto CarSection = Fn<void(__fastcall*)(void*, void*)>(0x5F6CD0);            // plain ret (0x609FF3) [checked]
 auto CarCollider = Fn<void(__fastcall*)(void*, void*, float)>(0x5FBBE0);    // ret 4 (0x60A011..0x60A017) [checked]
 // Teleport thiscall(pos*, speed, heading u16) ret 0xC: saves the mode, SetMovementMode(0), pos -> Car+0x60, heading ->
@@ -70,6 +74,7 @@ struct RealCar {
   uint8_t* car = nullptr;
   uint8_t* driver = nullptr;
   int slot = 0;
+  float centreLocal[3] = {};  // Car+0x60 - Car+0x50 in the car's rows, measured after the ctor (placing by origin)
   float kmh = 0, steerDeg = 0;
   bool drove = false;  // held a speed since it was placed: brakes to a stop at speed 0
   int mode = -1, drawn = -1, section = -1, reset = -1;  // last logged
@@ -94,7 +99,7 @@ RealCar* Find(const uint8_t* car) {
 int HeadingU16(float deg) { return static_cast<int>(std::lround(deg / 360.f * 65536.f)) & 0xFFFF; }
 
 void LogChanges(RealCar& r) {
-  const int mode = At<int>(r.car, kMode), drawn = r.car[kDrawn], section = At<int>(r.car, kSection),
+  const int mode = At<int>(r.car, kMode), drawn = r.car[kDrawn], section = r.car[kSection],
             reset = At<int>(r.car, kReset);
   if (mode == r.mode && drawn == r.drawn && section == r.section && reset == r.reset) return;
   const float* p = reinterpret_cast<const float*>(r.car + kPos);
@@ -107,7 +112,7 @@ void LogChanges(RealCar& r) {
 // mover follows the AI planner (0x5F471E; research section 5).
 bool ToPhysics(RealCar& r) {
   if (At<int>(r.car, kMode) == kModePhysics) return true;
-  if (!At<int>(r.car, kSection)) return false;
+  if (!r.car[kSection]) return false;
   SetMovementMode(r.car, nullptr, kModePhysics);
   return At<int>(r.car, kMode) == kModePhysics;
 }
@@ -227,6 +232,16 @@ uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg
   At<uint8_t*>(r.car, 0) = w;
   At<uint8_t*>(r.car, 4) = tail;
   SetMovementMode(r.car, nullptr, kModeParked);  // as 0x606571 for a non-player car outside class 3
+  CarSection(r.car, nullptr);
+  {  // where the centre of gravity sits from the drawn origin, in the car's own frame (Place)
+    const float* o = reinterpret_cast<const float*>(r.car + kPos);
+    const float* c = reinterpret_cast<const float*>(r.car + kCentre);
+    const float* m = reinterpret_cast<const float*>(r.car + kRows);
+    const float d[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
+    for (int k = 0; k < 3; ++k) r.centreLocal[k] = d[0] * m[k * 4] + d[1] * m[k * 4 + 1] + d[2] * m[k * 4 + 2];
+    U2LOG("realcar %d: centre from origin (car frame) %.3f %.3f %.3f", slot + 1, r.centreLocal[0], r.centreLocal[1],
+          r.centreLocal[2]);
+  }
   g_cars.push_back(r);
   const float* p = reinterpret_cast<const float*>(r.car + kPos);
   uint8_t* body = At<uint8_t*>(r.car, kBody);
@@ -254,10 +269,25 @@ void Destroy(uint8_t* car) {
 bool Alive(const uint8_t* car) { return Find(car) != nullptr; }
 void SetBeforeWorldDies(void (*fn)()) { g_beforeWorldDies = fn; }
 
-void Place(uint8_t* car, const Vec3& centre, float headingDeg) {
+void Place(uint8_t* car, const Vec3& origin, float headingDeg) {
   RealCar* r = Find(car);
   if (!r) return;
-  const float pos[3] = {centre.x, centre.y, centre.z};
+  // The teleport takes the centre of gravity (Car+0x60): the origin plus the measured offset turned to the new heading
+  // (yaw only; the ground snap settles pitch and roll), a few cm up for the snap.
+  const float a = headingDeg / 57.29578f, ca = std::cos(a), sa = std::sin(a);
+  const float* d = r->centreLocal;
+  const float pos[3] = {origin.x + d[0] * ca - d[1] * sa, origin.y + d[0] * sa + d[1] * ca, origin.z + d[2] + 0.05f};
+  Teleport(r->car, nullptr, pos, 0.f, HeadingU16(headingDeg));
+  r->drove = false;
+}
+
+void Turn(uint8_t* car, float headingDeg) {
+  RealCar* r = Find(car);
+  if (!r) return;
+  // About its own centre of gravity: the teleport puts Car+0x60 back where it is (user 2026-11-08: Heading turned the
+  // car along a curve when it went through the drawn origin and our cg offset).
+  const float* c = reinterpret_cast<const float*>(r->car + kCentre);
+  const float pos[3] = {c[0], c[1], c[2] + 0.05f};
   Teleport(r->car, nullptr, pos, 0.f, HeadingU16(headingDeg));
   r->drove = false;
 }
@@ -274,6 +304,7 @@ void Kick() {
   if (!g_world || World() != g_world) return;
   for (RealCar& r : g_cars) {
     if (r.kmh <= 0 || !r.car[kDrawn]) continue;
+    CarSection(r.car, nullptr);
     if (!ToPhysics(r)) {
       U2LOG("realcar %d: not started (no track section loaded under it)", r.slot + 1);
       continue;

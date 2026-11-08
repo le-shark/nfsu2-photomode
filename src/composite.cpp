@@ -1216,9 +1216,16 @@ void SyncPose(Car* c) {
 }
 
 void PlaceReal(Car* c) {
-  Vec3 centre;
-  if (!c || !HasReal(*c) || !CentreAt(*c, &centre)) return;
-  realcar::Place(c->spawn->real, centre, c->headingDeg);
+  Pose p;
+  if (!c || !HasReal(*c) || !Compute(*c, c->spawn->wheels, 0, &p)) return;
+  realcar::Place(c->spawn->real, p.pos, c->headingDeg);  // the drawn origin where the preview stood
+}
+
+void TurnReal(Car* c, float deltaDeg) {
+  if (!c || !HasReal(*c)) return;
+  const float h = WrapDeg(realcar::HeadingDeg(c->spawn->real) + deltaDeg);
+  realcar::Turn(c->spawn->real, h);
+  SyncFromReal(*c);
 }
 
 std::string StateText(const Car& c) {

@@ -75,6 +75,8 @@ bool IsReal(const Car* c);
 void SyncPose(Car* c);
 // The real car to c->at / c->headingDeg, at rest (teleport).
 void PlaceReal(Car* c);
+// The real car turned by deltaDeg about its own centre, at rest; c->at / c->headingDeg follow.
+void TurnReal(Car* c, float deltaDeg);
 // Status for the toast: "loading", "ready", "failed: ..."
 std::string StateText(const Car& c);
 
