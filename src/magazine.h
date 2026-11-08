@@ -21,10 +21,28 @@
 //   masthead rows 0..94, IT_XT from row 95; RSU masthead 0..87, its extras below). The in-game shoot frames the same
 //   window: UI_ShowCase_Preview.fng's GROUP_MASK leaves a 335 x 430-unit hole (refs/data/fng_json; verified-in-binary.md
 //   "Showcase crop mask"), MAGAZINEMAST (512 x 512 units) at its left edge.
-// - Masthead i goes with extra i when the record has one (STF and RSU list one masthead twice and two different extras;
-//   CAE lists its one extra three times; seven records have no extras).
+// - How the game picks a cover's layers [checked]: 0x5105C0 thiscall(record + 4, out*) draws each one at random on its
+//   own: out[0] = background[rand % n] (+0x24), out[1] = masthead[rand % n] (+0x30), out[2] = model (+0x38), out[3] =
+//   extra (+0x4C), out[4] = camera (+0x58); a count of 0 or 1 takes slot 0 (0x43C1C0 is the game's rand % n). So a
+//   masthead goes with any of the record's extras, and a record without extras has none (slot 0 is empty). Our list:
+//   every distinct masthead x extra pair (ParseCovers).
+// - How the game draws a cover [checked]: 0x523BC0 thiscall(0x863780; back, mast, model, extra) stores the four hashes
+//   at 0x863790..0x86379C and streams them in (0x494D30); the front-end cover screen then lays them on its objects with
+//   FEngSetTextureHash 0x495400: MagazineBack (0x54B0EF, UI_MagazineBack.fng, its own package under the 3D car),
+//   MagazineMast / MagazineChick / MagazineExtra (0x55B3DD..0x55B490, UI_MagazineReward.fng), each hidden (0x4954C0)
+//   when its hash is 0. All four objects are 512 x 512 units at (84, 35), the same frame as the shoot preview's
+//   MAGAZINEMAST, so every layer uses the same 335 x 430 window. In UI_MagazineReward the three share z = 500 and are
+//   listed MAGAZINEEXTRA, MAGAZINECHICK, MAGAZINEMAST; equal z draws in list order (verified-in-binary.md "FE draw
+//   order"), so bottom to top: background, car, extra, model, masthead. The shoot preview agrees (MAGAZINEEXTRA z 286
+//   behind MAGAZINEMAST z 276).
+// - The models are 512 x 512 with alpha: DXT3, or 8-bit palettised (+0x4A = 0x08; STF_ANNA_01, STF_JAMIE_01: 512 x 512
+//   indices then 256 BGRA entries, alpha 0..254; the BGRA order checked by eye on the decoded picture). Some run below
+//   row 430 (CAE_CRYSTAL_01 to row 512): the window crops them, as the reward screen's black bands do.
 // Names: the career's own titles, MAGAZINE_SETUP_<code>_TITLE (language strings; English kept for a missing string).
-// Not used: the backgrounds (the game's front-end covers put the car on them), the models (MagazineChick, 0x55B432).
+// Models: the game shows no names; the row uses the texture's own (CAE_CRYSTAL_01 -> "Crystal", IT_ANNA_HEIDI_01 ->
+// "Anna & Heidi").
+// Not used: the backgrounds. The game draws its covers in the front end, the car alone over UI_MagazineBack; our photo is
+// the whole scene with nothing that tells car from world, so there is nowhere for a background to show.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -61,11 +79,13 @@ inline const Title* Titles() {
   return t;
 }
 
-// One cover of the Magazine row: a masthead and maybe an extra (texture hashes in the streaming pack).
+// One cover of the Magazine row: a masthead and maybe an extra (texture hashes in the streaming pack), and the record's
+// models for the Cover Model row.
 struct Cover {
   int record = 0;    // index into Titles()
-  int variant = 0;   // 0-based among the record's mastheads
+  int variant = 0;   // 0-based among the record's covers
   uint32_t mast = 0, extra = 0;
+  std::vector<uint32_t> models;
 };
 
 inline uint32_t U32(const uint8_t* p) {
@@ -74,7 +94,20 @@ inline uint32_t U32(const uint8_t* p) {
   return v;
 }
 
-// The covers of MAGAZINES_FRONTEND.BIN, in file order; a record whose key is not its code's is left out.
+// The distinct non-zero hashes of n slots (n 0 or 1: slot 0 only, as the game's pick).
+inline std::vector<uint32_t> Distinct(const uint8_t* slots, uint32_t n) {
+  std::vector<uint32_t> out;
+  for (uint32_t i = 0; i < (n > 1 ? n : 1); ++i) {
+    const uint32_t h = U32(slots + 4 * i);
+    bool seen = !h;
+    for (uint32_t x : out) seen = seen || x == h;
+    if (!seen) out.push_back(h);
+  }
+  return out;
+}
+
+// The covers of MAGAZINES_FRONTEND.BIN, in file order: every distinct masthead x extra pair of a record (masthead
+// first); a record whose key is not its code's is left out.
 inline std::vector<Cover> ParseCovers(const uint8_t* d, size_t size) {
   std::vector<Cover> out;
   for (int r = 0; r < kRecords; ++r) {
@@ -83,16 +116,48 @@ inline std::vector<Cover> ParseCovers(const uint8_t* d, size_t size) {
     const uint8_t* p = d + o;
     const std::string label = std::string("MAGAZINE_SETUP_") + Titles()[r].code;
     if (U32(p + 0x04) != StringHash(label.c_str())) continue;
-    const uint32_t nMast = U32(p + 0x10), nExtra = U32(p + 0x18);
-    if (nMast > 2 || nExtra > 3) continue;
-    for (uint32_t i = 0; i < nMast; ++i) {
-      Cover c;
-      c.record = r;
-      c.variant = static_cast<int>(i);
-      c.mast = U32(p + 0x30 + 4 * i);
-      c.extra = i < nExtra ? U32(p + 0x4C + 4 * i) : 0;
-      if (c.mast) out.push_back(c);
+    const uint32_t nMast = U32(p + 0x10), nModel = U32(p + 0x14), nExtra = U32(p + 0x18);
+    if (nMast > 2 || nModel > 5 || nExtra > 3) continue;
+    const std::vector<uint32_t> masts = Distinct(p + 0x30, nMast), models = Distinct(p + 0x38, nModel);
+    std::vector<uint32_t> extras = Distinct(p + 0x4C, nExtra);
+    if (extras.empty()) extras.push_back(0);
+    int variant = 0;
+    for (uint32_t m : masts)
+      for (uint32_t x : extras) {
+        Cover c;
+        c.record = r;
+        c.variant = variant++;
+        c.mast = m;
+        c.extra = x;
+        c.models = models;
+        out.push_back(c);
+      }
+  }
+  return out;
+}
+
+// A model's row name from its texture's name and its masthead's: the part between the magazine's prefix and the number,
+// words joined with " & " ("CAE_CRYSTAL_01" with "CAE_MASTHEAD_01" -> "Crystal"; "SS_CRYSTAL_ALEX_01" -> "Crystal &
+// Alex"). Empty when the names do not fit that pattern.
+inline std::string ModelLabel(const std::string& model, const std::string& mast) {
+  const size_t m = mast.find("MASTHEAD");
+  if (m == std::string::npos) return "";
+  const std::string prefix = mast.substr(0, m);
+  if (model.compare(0, prefix.size(), prefix) != 0) return "";
+  std::string core = model.substr(prefix.size());
+  const size_t last = core.find_last_of('_');
+  if (last != std::string::npos && last + 1 < core.size() && core.find_first_not_of("0123456789", last + 1) == std::string::npos)
+    core = core.substr(0, last);
+  std::string out;
+  bool start = true;
+  for (char ch : core) {
+    if (ch == '_') {
+      out += " & ";
+      start = true;
+      continue;
     }
+    out += start ? ch : static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+    start = false;
   }
   return out;
 }
@@ -123,8 +188,10 @@ inline std::vector<PackEntry> ParsePackIndex(const uint8_t* d, size_t size) {
 
 // A decoded entry: pixels, then the 0x7C texture record, then a 0x20 slot (check_tpk.py). Width / height / format of
 // the record: +0x44, +0x46 u16, +0x4A u8 (0x24 = DXT3).
+// Also the name (+0x0C, 24 characters).
 struct TexInfo {
   int w = 0, h = 0, format = 0;
+  std::string name;
 };
 inline bool EntryInfo(const std::vector<uint8_t>& dec, TexInfo* t) {
   if (dec.size() < 0x9C) return false;
@@ -135,7 +202,21 @@ inline bool EntryInfo(const std::vector<uint8_t>& dec, TexInfo* t) {
   t->w = w;
   t->h = h;
   t->format = rec[0x4A];
+  const char* n = reinterpret_cast<const char*>(rec + 0x0C);
+  t->name.assign(n, strnlen(n, 24));
   return true;
+}
+
+// 8-bit palettised (format 0x08) -> RGBA: w*h indices, then 256 entries of B, G, R, A.
+inline void DecodeP8(const uint8_t* data, int w, int h, uint8_t* rgba) {
+  const uint8_t* pal = data + static_cast<size_t>(w) * h;
+  for (size_t i = 0, n = static_cast<size_t>(w) * h; i < n; ++i) {
+    const uint8_t* e = pal + data[i] * 4;
+    rgba[i * 4] = e[2];
+    rgba[i * 4 + 1] = e[1];
+    rgba[i * 4 + 2] = e[0];
+    rgba[i * 4 + 3] = e[3];
+  }
 }
 
 // DXT3 -> RGBA (straight alpha, rows top to bottom); w and h multiples of 4, blocks w*h bytes.
@@ -174,20 +255,23 @@ inline void DecodeDxt3(const uint8_t* blocks, int w, int h, uint8_t* rgba) {
     }
 }
 
-// The cover image: the top-left kCoverW x kCoverH of the masthead with the extra over it ("over", straight alpha).
-// src images are kTexSize x kTexSize RGBA; extra may be null. out: kCoverW x kCoverH RGBA.
-inline void ComposeCover(const uint8_t* mast, const uint8_t* extra, std::vector<uint8_t>* out) {
+// The cover image: the top-left kCoverW x kCoverH of the layers, each "over" the ones before (straight alpha), bottom
+// to top in the game's order: extra, model, masthead (any may be null). Sources kTexSize x kTexSize RGBA; out
+// kCoverW x kCoverH RGBA.
+inline void ComposeCover(const uint8_t* extra, const uint8_t* model, const uint8_t* mast, std::vector<uint8_t>* out) {
   out->assign(static_cast<size_t>(kCoverW) * kCoverH * 4, 0);
+  const uint8_t* layers[3] = {extra, model, mast};
   for (int y = 0; y < kCoverH; ++y)
     for (int x = 0; x < kCoverW; ++x) {
       const size_t s = (static_cast<size_t>(y) * kTexSize + x) * 4, d = (static_cast<size_t>(y) * kCoverW + x) * 4;
-      float r = mast[s] / 255.f, g = mast[s + 1] / 255.f, b = mast[s + 2] / 255.f, a = mast[s + 3] / 255.f;
-      if (extra) {
-        const float ea = extra[s + 3] / 255.f, oa = ea + a * (1 - ea);
+      float r = 0, g = 0, b = 0, a = 0;
+      for (const uint8_t* l : layers) {
+        if (!l) continue;
+        const float la = l[s + 3] / 255.f, oa = la + a * (1 - la);
         if (oa > 0) {
-          r = (extra[s] / 255.f * ea + r * a * (1 - ea)) / oa;
-          g = (extra[s + 1] / 255.f * ea + g * a * (1 - ea)) / oa;
-          b = (extra[s + 2] / 255.f * ea + b * a * (1 - ea)) / oa;
+          r = (l[s] / 255.f * la + r * a * (1 - la)) / oa;
+          g = (l[s + 1] / 255.f * la + g * a * (1 - la)) / oa;
+          b = (l[s + 2] / 255.f * la + b * a * (1 - la)) / oa;
         }
         a = oa;
       }

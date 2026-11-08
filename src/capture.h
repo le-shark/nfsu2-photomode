@@ -27,6 +27,7 @@ struct CaptureParams {
   std::string outPath;      // full path of the .png
   int aspect = 0;           // Aspect Ratio (frame.h): the bars are drawn into the image
   int magazine = 0;         // Magazine row (magazine_load.h): the cover drawn over the photo area, 0 none
+  int coverModel = 0;       // Cover Model row: the cover's model, 0 none
   bool crop = false;        // Crop to Ratio: the PNG is the photo area only
 };
 

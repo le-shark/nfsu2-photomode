@@ -69,13 +69,14 @@ enum class Scene { None, Race, Garage };
 // User 2026-10-20: Watermark (default None) and Watermark Pos. (disabled while None), before Take Picture.
 // User 2026-11-08: Magazine (default Off) under Watermark Pos.: a game magazine / DVD cover over the photo, cropped to
 // its shape; Aspect Ratio, Crop to Ratio, Watermark and Watermark Pos. are grey meanwhile and keep their values.
+// User 2026-11-08: Cover Model under it (the cover's model photo, Off by default; grey while Magazine is Off).
 // User 2026-10-22: Take Picture is the last row, Drive above it (MenuRow skips Drive when [PhotoMode] Drive = 0).
 // User 2026-10-31 (release): Wheel Angle, Rain Drops and Sound Effects, after Grid. Racer tags are key T only.
 // User 2026-11-04: Rain Drops and World Sound left the menu: keys R and M only, as T.
 // User 2026-11-07 (Composition, from the interface prototype tools/photomode_ui): Composition between Drive and Take
 // Picture opens its own screen: Add Car, Select Car; Select Car's Enter opens move mode with the car's own rows.
 enum Row { RowCamera, RowFocal, RowRoll, RowTarget, RowFocusMode, RowFocus, RowAperture, RowShutter, RowFollow, RowResolution,
-           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazine, RowDrive, RowComposition, RowTake, RowCount,
+           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazine, RowCoverModel, RowDrive, RowComposition, RowTake, RowCount,
            // The Composition screens' rows (never in the main list; RowCount itself means "no row")
            RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading,
            RowCarRemove, RowKeepCars,
@@ -209,6 +210,7 @@ struct PhotoMode {
   watermark::Overlay wmOverlay;
   // Magazine row (magazine_load.h): 0 Off, else a cover of the game's magazines; read from the game's files at the row's first change.
   int magazine = 0;
+  int coverModel = 0;           // Cover Model row: 0 Off, else the magazine's model 1..n (magazine_load.h)
   magazine::Library magazines;
   watermark::Overlay magOverlay;
   bool driving = false;         // Drive: the world runs and the car takes the driving keys (StartDrive)
@@ -1280,6 +1282,7 @@ void StartCapture() {
   p.aspect = g->magazine ? frame::kMagazine : g->aspect;  // a cover: its own shape, always cropped
   p.crop = g->magazine || (g->aspect && g->crop);
   p.magazine = g->magazine;
+  p.coverModel = g->coverModel;
   if (p.sample.tiles > 1) {
     // 2x: supersampled in one pass (motion blur works); tiles only when the targets don't fit. The probe's targets and
     // the held copies are not needed meanwhile (7-10 bytes a pixel; rebuilt on demand).
@@ -1786,11 +1789,18 @@ void Adjust(int row, int dir) {
       // The next cover that decodes (Off always can); one that does not stays in the list but is stepped over.
       if (g->magazines.Load())
         for (int n = g->magazines.Count() + 1, i = Wrap(g->magazine + dir, n); ; i = Wrap(i + dir, n))
-          if (i == 0 || g->magazines.Image(i)) {
+          if (i == 0 || g->magazines.Image(i, g->coverModel <= g->magazines.ModelCount(i) ? g->coverModel : 0)) {
             g->magazine = i;
+            if (g->coverModel > g->magazines.ModelCount(i)) g->coverModel = 0;  // kept while the next one has it
             g->magOverlay.Free();  // its texture is keyed by the image's address, which a new cover may reuse
             break;
           }
+      break;
+    case RowCoverModel:  // only with a magazine (IsRowEnabled)
+      if (g->magazine) {
+        g->coverModel = Wrap(g->coverModel + dir, g->magazines.ModelCount(g->magazine) + 1);
+        g->magOverlay.Free();
+      }
       break;
     default: break;
   }
@@ -1810,6 +1820,7 @@ bool IsRowEnabled(int row) {
   if (g->placing && g->menuScreen == MenuScreen::Composition) return row == (g->placingGuy ? RowAddGuy : RowAddCar);
   if (row == RowFocus) return g->focusMode == FocusMode::Manual;
   if (GreyedByMagazine(row)) return false;
+  if (row == RowCoverModel) return g->magazine != 0 && g->magazines.ModelCount(g->magazine) > 0;
   if (row == RowWatermarkPos) return g->watermark != 0;
   if (row == RowCrop) return g->aspect != 0;
   return true;
@@ -1846,7 +1857,7 @@ std::string RowLabel(int row) {
   static const char* names[RowCount] = {"Camera Mode", "Focal Length", "Roll",     "Focus Target",
                                         "Focus Mode", "Focus",        "Aperture", "Shutter Speed",
                                         "Shutter Follow", "Resolution", "Aspect Ratio", "Crop to Ratio", "Grid", "Wheel Angle",
-                                        "Watermark", "Watermark Pos.", "Magazine",
+                                        "Watermark", "Watermark Pos.", "Magazine", "Cover Model",
                                         "Drive", "Composition", "Take Picture"};
   static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",      "Move",
                                                  "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars",
@@ -1888,6 +1899,7 @@ std::string RowValue(int row) {
     case RowWatermark: return g->watermark < static_cast<int>(g->wm.size()) ? g->wm[g->watermark].name : "None";
     case RowWatermarkPos: return watermark::CornerName(g->wmCorner);
     case RowMagazine: return g->magazines.Name(g->magazine);
+    case RowCoverModel: return g->magazines.ModelName(g->magazine, g->coverModel);
     case RowAddCar: return g->placing && !g->placingGuy ? CarLabel(ChosenCar()) : "";
     case RowAddGuy: return g->placing && g->placingGuy ? GuyLabel(g->guy) : "";
     case RowSelectGuy: return g->placing ? "" : GuyLabel(g->guy);
@@ -2408,6 +2420,7 @@ void DrawOverlays(IDirect3DDevice9* dev, bool resolve = false) {
     h *= tiles;
   }
   const int mag = g->state == State::Capturing ? g->capture.Params().magazine : g->magazine;
+  const int model = g->state == State::Capturing ? g->capture.Params().coverModel : g->coverModel;
   const int aspect = g->state == State::Capturing ? g->capture.Params().aspect : mag ? frame::kMagazine : g->aspect;
   const frame::Rect area = frame::Fit(w, h, aspect);
   frame::Rect bars[4];
@@ -2418,7 +2431,7 @@ void DrawOverlays(IDirect3DDevice9* dev, bool resolve = false) {
   const watermark::Rect a{static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.w),
                           static_cast<float>(area.h)};
   if (mag) {  // the cover over the whole photo area, which has its shape (frame::kMagazine)
-    if (auto img = g->magazines.Image(mag)) g->magOverlay.DrawRect(dev, img.get(), a, ox, oy);
+    if (auto img = g->magazines.Image(mag, model)) g->magOverlay.DrawRect(dev, img.get(), a, ox, oy);
   } else if (g->watermark && EnsureWatermark(g->watermark)) {
     g->wmOverlay.Draw(dev, g->wm[g->watermark].mark, g->wmCorner, a, h, ox, oy);
   }

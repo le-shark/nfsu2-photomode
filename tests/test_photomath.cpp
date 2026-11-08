@@ -673,7 +673,8 @@ TEST(MagazineParsesCoverRecords) {
   using namespace magazine;
   std::vector<uint8_t> d(kRecordsAt + kRecords * kRecordSize, 0);
   auto put = [&](size_t o, uint32_t v) { std::memcpy(&d[o], &v, 4); };
-  // Record 2 (IT): two mastheads, two extras; record 5 (STF): one masthead twice, two extras; record 1 (EGT): no extras.
+  // Record 2 (IT): two mastheads, two extras (any pair: 4 covers); record 5 (STF): one masthead twice, two extras (2);
+  // record 1 (EGT): no extras (2), three models.
   const size_t it = kRecordsAt + 2 * kRecordSize, stf = kRecordsAt + 5 * kRecordSize, egt = kRecordsAt + kRecordSize;
   put(it + 4, StringHash("MAGAZINE_SETUP_IT"));
   put(it + 0x10, 2), put(it + 0x18, 2), put(it + 0x30, 0x311FC842), put(it + 0x34, 0x311FC843);
@@ -683,13 +684,17 @@ TEST(MagazineParsesCoverRecords) {
   put(stf + 0x4C, 0x3656B337), put(stf + 0x50, 0x3656B338);
   put(egt + 4, StringHash("MAGAZINE_SETUP_EGT"));
   put(egt + 0x10, 2), put(egt + 0x30, 0x53F231E5), put(egt + 0x34, 0x53F231E6);
+  put(egt + 0x14, 3), put(egt + 0x38, 0x071EC488), put(egt + 0x3C, 0x24FF5C00), put(egt + 0x40, 0x4DCBEE81);
   put(kRecordsAt + 3 * kRecordSize + 4, 0x12345678);  // a wrong key: left out
   const std::vector<Cover> c = ParseCovers(d.data(), d.size());
-  CHECK(c.size() == 6);
-  CHECK(c[0].record == 1 && c[0].mast == 0x53F231E5 && c[0].extra == 0);
-  CHECK(c[2].record == 2 && c[2].variant == 0 && c[2].extra == 0x10675CE7);
-  CHECK(c[3].variant == 1 && c[3].mast == 0x311FC843 && c[3].extra == 0x10675CE8);
-  CHECK(c[5].record == 5 && c[5].mast == 0xECEA9A92 && c[5].extra == 0x3656B338);
+  CHECK(c.size() == 8);
+  CHECK(c[0].record == 1 && c[0].mast == 0x53F231E5 && c[0].extra == 0 && c[0].models.size() == 3);
+  CHECK(c[1].mast == 0x53F231E6 && c[1].models[2] == 0x4DCBEE81);
+  CHECK(c[2].record == 2 && c[2].mast == 0x311FC842 && c[2].extra == 0x10675CE7);
+  CHECK(c[3].mast == 0x311FC842 && c[3].extra == 0x10675CE8);  // masthead 1 with extra 2: the game picks them apart
+  CHECK(c[5].variant == 3 && c[5].mast == 0x311FC843 && c[5].extra == 0x10675CE8 && c[5].models.empty());
+  CHECK(c[6].record == 5 && c[6].mast == 0xECEA9A92 && c[6].extra == 0x3656B337);
+  CHECK(c[7].mast == 0xECEA9A92 && c[7].extra == 0x3656B338);
   CHECK(StringHash("MAGAZINE_SETUP_CAE") == 0x601417C3u);  // enums.txt
   CHECK(StringHash("CAE_MASTHEAD_01") == 0x03506E0Eu);     // the pack's index
 }
@@ -725,16 +730,44 @@ TEST(MagazineDxt3AndCompose) {
   CHECK(px[4] == 0 && px[6] == 255 && px[7] == 17);                      // texel 1: blue, alpha 1 * 17
   CHECK(px[8] == 170 && px[10] == 85);                                   // texel 2: 2/3 red + 1/3 blue
   CHECK(px[15 * 4 + 3] == 255 && px[15 * 4] == 85 && px[15 * 4 + 2] == 170);  // texel 15: index 3, alpha 15
-  // Compose: the cover's top-left corner, the extra over the masthead.
-  std::vector<uint8_t> mast(kTexSize * kTexSize * 4, 0), extra(kTexSize * kTexSize * 4, 0), out;
-  mast[0] = 200, mast[3] = 255;              // (0,0): opaque masthead
-  extra[0] = 10, extra[3] = 255;             // ... under an opaque extra
+  // Compose, the game's order bottom to top: extra, model, masthead.
+  std::vector<uint8_t> mast(kTexSize * kTexSize * 4, 0), extra(kTexSize * kTexSize * 4, 0),
+      model(kTexSize * kTexSize * 4, 0), out;
+  mast[0] = 200, mast[3] = 255;              // (0,0): the opaque masthead is on top
+  extra[0] = 10, extra[3] = 255;
+  model[0] = 50, model[3] = 255;
+  model[4] = 50, model[7] = 255;             // (1,0): the model over the extra
+  extra[4] = 10, extra[7] = 255;
   mast[(1 * kTexSize + 1) * 4 + 1] = 100, mast[(1 * kTexSize + 1) * 4 + 3] = 128;  // (1,1): half masthead only
   mast[(kCoverH * kTexSize) * 4 + 3] = 255;  // row 430: outside the cover
-  ComposeCover(mast.data(), extra.data(), &out);
+  ComposeCover(extra.data(), model.data(), mast.data(), &out);
   CHECK(out.size() == static_cast<size_t>(kCoverW) * kCoverH * 4);
-  CHECK(out[0] == 10 && out[3] == 255);
+  CHECK(out[0] == 200 && out[3] == 255);
+  CHECK(out[4] == 50 && out[7] == 255);
   CHECK(out[(1 * kCoverW + 1) * 4 + 1] == 100 && out[(1 * kCoverW + 1) * 4 + 3] == 128);
-  ComposeCover(mast.data(), nullptr, &out);
-  CHECK(out[0] == 200);
+  ComposeCover(extra.data(), nullptr, mast.data(), &out);  // no model: the extra shows at (1,0)
+  CHECK(out[4] == 10);
+  // A half-transparent model over an opaque extra: straight-alpha "over".
+  model[4] = 250, model[7] = 128;
+  ComposeCover(extra.data(), model.data(), nullptr, &out);
+  CHECK(out[7] == 255 && out[4] >= 129 && out[4] <= 131);  // 250 * 0.502 + 10 * 0.498
+}
+
+TEST(MagazinePalettisedAndModelNames) {
+  using namespace magazine;
+  // 4x4 indices (all 1) then 256 BGRA entries: entry 1 = B 10, G 20, R 30, A 40.
+  std::vector<uint8_t> d(16 + 1024, 0);
+  for (int i = 0; i < 16; ++i) d[i] = 1;
+  d[16 + 4] = 10, d[16 + 5] = 20, d[16 + 6] = 30, d[16 + 7] = 40;
+  uint8_t px[16 * 4];
+  DecodeP8(d.data(), 4, 4, px);
+  CHECK(px[0] == 30 && px[1] == 20 && px[2] == 10 && px[3] == 40);
+  CHECK(px[15 * 4] == 30 && px[15 * 4 + 3] == 40);
+  CHECK(ModelLabel("CAE_CRYSTAL_01", "CAE_MASTHEAD_01") == "Crystal");
+  CHECK(ModelLabel("IT_ANNA_HEIDI_01", "IT_MASTHEAD_02") == "Anna & Heidi");
+  CHECK(ModelLabel("GTI_FIN_LAYLA_01", "GTI_FIN_MASTHEAD_01") == "Layla");
+  CHECK(ModelLabel("SS_CRYSTAL_ALEX_01", "SS_MASTHEAD_01") == "Crystal & Alex");
+  CHECK(ModelLabel("ST_JAMIE_02", "ST_MASTHEAD_01") == "Jamie");
+  CHECK(ModelLabel("CAE_CRYSTAL_01", "SS_MASTHEAD_01").empty());  // another magazine's prefix
+  CHECK(ModelLabel("CAE_CRYSTAL_01", "CAE_BG_01").empty());       // not a masthead
 }

@@ -2,6 +2,7 @@
 // The Magazine row's covers, loaded from the game's install when photo mode first needs them (magazine.h has the data
 // layout and its evidence). Index 0 is Off; 1..Count() the covers.
 #include <memory>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -15,21 +16,27 @@ class Library {
   bool Load();  // once; false (logged) when the files are missing or hold no cover
   int Count() const { return static_cast<int>(covers_.size()); }
   const char* Name(int i) const;  // "Off" for 0
-  // The cover image (kCoverW x kCoverH, straight alpha), decoded on first use; only the last one asked is kept.
-  std::shared_ptr<const watermark::Image> Image(int i);
+  // The cover image (kCoverW x kCoverH, straight alpha) with model `model` (0 none, 1..ModelCount), decoded on first
+  // use; only the last one asked is kept.
+  std::shared_ptr<const watermark::Image> Image(int i, int model);
+  int ModelCount(int i) const;
+  std::string ModelName(int i, int model);  // "Off" for 0
 
  private:
   struct Entry {
     Cover cover;
     std::string title, name;
-    std::shared_ptr<const watermark::Image> image;
   };
   const PackEntry* Find(uint32_t hash) const;
-  bool DecodeTexture(uint32_t hash, std::vector<uint8_t>* rgba) const;
+  // rgba (kTexSize x kTexSize) and / or the texture's name; either may be null.
+  bool DecodeTexture(uint32_t hash, std::vector<uint8_t>* rgba, std::string* name = nullptr) const;
   bool loaded_ = false;
   std::vector<uint8_t> pack_;
   std::vector<PackEntry> index_;
   std::vector<Entry> covers_;
+  std::shared_ptr<const watermark::Image> image_;
+  int imageCover_ = 0, imageModel_ = 0;
+  std::vector<std::pair<uint32_t, std::string>> modelNames_;
 };
 
 }  // namespace photomode::magazine
