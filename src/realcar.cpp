@@ -47,6 +47,23 @@ auto CarCollider = Fn<void(__fastcall*)(void*, void*, float)>(0x5FBBE0);    // r
 // Car+0x40C, steer Car+0x40E = 0, speed -> Car+0x42C, then the old mode again with a new mover (0x5F52C0..0x5F532B)
 // [checked].
 auto Teleport = Fn<void(__fastcall*)(void*, void*, const void*, float, int)>(0x5F52C0);
+// Deactivate 0x5F6E20 thiscall, plain ret: Car+0x550 = 0, collision body off (0x5930F0: body+0x17 += 1), mode 0,
+// Car+0x60 to the park point [0x8025B0], driver class 0; the race load uses it on the free-roam encounter racers it
+// parks (0x606560) [checked 0x5F6E20..0x5F6E65]. Its counterpart Activate 0x5F6D50 sets Car+0x550 = 1 and the body on
+// with 0x593100(1) (body+0x17 = 0, ret 4) but also installs the AI class of the DriverInfo type (0x5F6D9E..0x5F6DB8), so
+// we revive by hand [checked].
+auto Deactivate = Fn<void(__fastcall*)(void*, void*)>(0x5F6E20);
+auto BodyOn = Fn<void(__fastcall*)(void*, void*, int)>(0x593100);
+// Car::SetRide 0x601110 thiscall(ride*) ret 4 (0x6012AD): copies the ride into DriverInfo+0x10, new CPI, collision
+// body, CarRenderInfo (old one deleted) and mover; the game re-models its traffic with it at load (0x4200AB) [checked].
+auto SetRide = Fn<void(__fastcall*)(void*, void*, const void*)>(0x601110);
+// The car loader's unload by handle (composite.cpp: 0x63AE00, ret 4), the loader 0x8A3288.
+auto Loader_Unload = Fn<void(__fastcall*)(void*, void*, int)>(0x63AE00);
+void* const kLoader = reinterpret_cast<void*>(0x8A3288);
+// Front-wheel matrices from Car+0x40E (photo mode's Wheel Angle: 0x5921B0 thiscall(Car+0x40; wheel) ret 4, [game]
+// 2026-11-01).
+auto BuildWheel = Fn<void(__fastcall*)(void*, void*, int)>(0x5921B0);
+constexpr size_t kSteerAngle = 0x40E;
 // A composite paint slot on a ride, as composite.cpp (SetCompositeSkin 0x61C280, ret 4).
 auto SetCompositeSkin = Fn<void(__fastcall*)(void*, void*, int)>(0x61C280);
 
@@ -77,6 +94,12 @@ struct RealCar {
   float centreLocal[3] = {};  // Car+0x60 - Car+0x50 in the car's rows, measured after the ctor (placing by origin)
   float kmh = 0, steerDeg = 0;
   bool drove = false;  // held a speed since it was placed: brakes to a stop at speed 0
+  // Removed from Composition but never destroyed mid-race (Retire): effects keep pointers to their Car (skid marks,
+  // tyre smoke: [game] 2026-11-08 two crashes reading a freed car's Car+0x5B4), so it stays allocated and deactivated
+  // until the next Create takes it (SetRide) or the World dtor destroys it. heldHandle: its model's loader handle,
+  // unloaded once its CarRenderInfo is gone.
+  bool retired = false;
+  int heldHandle = 0;
   int mode = -1, drawn = -1, section = -1, reset = -1;  // last logged
   DWORD lastSpeedLog = 0;
 };
@@ -92,7 +115,7 @@ bool InRace() { return Var<int>(addr::GameFlowState) == 6 && World(); }
 RealCar* Find(const uint8_t* car) {
   if (!car || !g_world) return nullptr;
   for (RealCar& r : g_cars)
-    if (r.car == car) return &r;
+    if (r.car == car && !r.retired) return &r;
   return nullptr;
 }
 
@@ -154,13 +177,13 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
     for (RealCar& r : g_cars) {
       CarSection(r.car, nullptr);
       CarCollider(r.car, nullptr, dt);
-      Drive(r);
+      if (!r.retired) Drive(r);
     }
   oWorldUpdate(world, edx, dt);
   if (ours)
     for (RealCar& r : g_cars) {
       CarSection(r.car, nullptr);
-      LogChanges(r);
+      if (!r.retired) LogChanges(r);
     }
 }
 
@@ -175,7 +198,10 @@ void __fastcall WorldDtorDetour(void* world, void* edx) {
   oWorldDtor(world, edx);
   if (world != g_world) return;
   if (!g_cars.empty()) U2LOG("realcar: world destroyed with %zu real cars (the game destroyed them)", g_cars.size());
-  for (RealCar& r : g_cars) GameFree(r.driver);
+  for (RealCar& r : g_cars) {
+    if (r.heldHandle) Loader_Unload(kLoader, nullptr, r.heldHandle);  // its CarRenderInfo went with the car
+    GameFree(r.driver);
+  }
   g_cars.clear();
   g_world = nullptr;
 }
@@ -195,6 +221,17 @@ void ForgetSkids(const uint8_t* car) {
   if (cleared) U2LOG("realcar: %d skid marks let go of the car (of %d)", cleared, n);
 }
 
+// Where the centre of gravity sits from the drawn origin, in the car's own frame (Place).
+void MeasureCentre(RealCar& r) {
+  const float* o = reinterpret_cast<const float*>(r.car + kPos);
+  const float* c = reinterpret_cast<const float*>(r.car + kCentre);
+  const float* m = reinterpret_cast<const float*>(r.car + kRows);
+  const float d[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
+  for (int k = 0; k < 3; ++k) r.centreLocal[k] = d[0] * m[k * 4] + d[1] * m[k * 4 + 1] + d[2] * m[k * 4 + 2];
+  U2LOG("realcar %d: centre from origin (car frame) %.3f %.3f %.3f", r.slot + 1, r.centreLocal[0], r.centreLocal[1],
+        r.centreLocal[2]);
+}
+
 int FreeSlot() {
   for (int k = 0; k < kSlots; ++k) {
     bool used = false;
@@ -212,6 +249,29 @@ uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg
     if (!g_cars.empty()) U2LOG("realcar: new world, %zu real cars forgotten", g_cars.size());
     g_cars.clear();
     g_world = World();
+  }
+  for (RealCar& old : g_cars) {
+    if (!old.retired) continue;
+    // A retired car takes the new ride (SetRide builds its new render info; then the old model can go), comes back on
+    // and is teleported here, parked.
+    SetRide(old.car, nullptr, ride);
+    if (skin) SetCompositeSkin(old.driver + 0x10, nullptr, skin);
+    if (old.heldHandle) Loader_Unload(kLoader, nullptr, old.heldHandle);
+    old.heldHandle = 0;
+    old.retired = false;
+    old.kmh = old.steerDeg = 0;
+    old.drove = false;
+    old.mode = old.drawn = old.section = old.reset = -1;
+    old.car[kDrawn] = 1;
+    if (uint8_t* body = At<uint8_t*>(old.car, kBody)) BodyOn(body, nullptr, 1);
+    SetMovementMode(old.car, nullptr, kModeParked);
+    const float pos[3] = {centre.x, centre.y, centre.z};
+    Teleport(old.car, nullptr, pos, 0.f, HeadingU16(headingDeg));
+    CarSection(old.car, nullptr);
+    MeasureCentre(old);
+    U2LOG("realcar %d: reused for a new car (skin %d) heading %.0f", old.slot + 1, skin, headingDeg);
+    LogChanges(old);
+    return old.car;
   }
   const int slot = FreeSlot();
   if (slot < 0) return *why = "no free slot", nullptr;
@@ -248,15 +308,7 @@ uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg
   At<uint8_t*>(r.car, 4) = tail;
   SetMovementMode(r.car, nullptr, kModeParked);  // as 0x606571 for a non-player car outside class 3
   CarSection(r.car, nullptr);
-  {  // where the centre of gravity sits from the drawn origin, in the car's own frame (Place)
-    const float* o = reinterpret_cast<const float*>(r.car + kPos);
-    const float* c = reinterpret_cast<const float*>(r.car + kCentre);
-    const float* m = reinterpret_cast<const float*>(r.car + kRows);
-    const float d[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
-    for (int k = 0; k < 3; ++k) r.centreLocal[k] = d[0] * m[k * 4] + d[1] * m[k * 4 + 1] + d[2] * m[k * 4 + 2];
-    U2LOG("realcar %d: centre from origin (car frame) %.3f %.3f %.3f", slot + 1, r.centreLocal[0], r.centreLocal[1],
-          r.centreLocal[2]);
-  }
+  MeasureCentre(r);
   g_cars.push_back(r);
   const float* p = reinterpret_cast<const float*>(r.car + kPos);
   uint8_t* body = At<uint8_t*>(r.car, kBody);
@@ -266,20 +318,19 @@ uint8_t* Create(const void* ride, int skin, const Vec3& centre, float headingDeg
   return r.car;
 }
 
-void Destroy(uint8_t* car) {
+void Retire(uint8_t* car, int loaderHandle) {
   RealCar* r = Find(car);
-  if (!r) return;
-  // Unlink from the World render list as the World dtor does (0x5FF726..0x5FF72D), then dtor and free.
-  uint8_t* next = At<uint8_t*>(r->car, 0);
-  uint8_t* prev = At<uint8_t*>(r->car, 4);
-  At<uint8_t*>(prev, 0) = next;
-  At<uint8_t*>(next, 4) = prev;
-  ForgetSkids(r->car);
-  Car_dtor(r->car, nullptr);
-  GameFree(r->car);
-  GameFree(r->driver);
-  U2LOG("realcar %d: removed", r->slot + 1);
-  g_cars.erase(g_cars.begin() + (r - g_cars.data()));
+  if (!r) {  // gone with its world (its render info too): nothing draws from the model any more
+    if (loaderHandle) Loader_Unload(kLoader, nullptr, loaderHandle);
+    return;
+  }
+  ForgetSkids(r->car);  // its marks are drawn in every view from now on (the car is hidden)
+  Deactivate(r->car, nullptr);
+  r->retired = true;
+  r->kmh = r->steerDeg = 0;
+  r->drove = false;
+  r->heldHandle = loaderHandle;
+  U2LOG("realcar %d: removed (kept deactivated until reused or the race ends)", r->slot + 1);
 }
 
 bool Alive(const uint8_t* car) { return Find(car) != nullptr; }
@@ -313,7 +364,17 @@ void SetShown(uint8_t* car, bool shown) {
 }
 
 void SetDrive(uint8_t* car, float kmh, float steerDeg) {
-  if (RealCar* r = Find(car)) r->kmh = kmh, r->steerDeg = steerDeg;
+  RealCar* r = Find(car);
+  if (!r) return;
+  r->kmh = kmh;
+  if (steerDeg == r->steerDeg) return;
+  r->steerDeg = steerDeg;
+  // Shown at once while parked (user 2026-11-08: the wheels did not turn with Steer): the front wheels' angle Car+0x40E
+  // and their matrices, as the Wheel Angle row does; a driven car's mover takes it from the controller word itself.
+  if (At<int>(r->car, kMode) != kModePhysics) {
+    At<uint16_t>(r->car, kSteerAngle) = static_cast<uint16_t>(std::lround(steerDeg * 65536.f / 360.f) & 0xFFFF);
+    for (int i = 0; i < 2; ++i) BuildWheel(r->car + 0x40, nullptr, i);
+  }
 }
 
 void Kick() {

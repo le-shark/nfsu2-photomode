@@ -495,8 +495,6 @@ void UnlinkLights(Spawn& sp) {
 void FreeSpawn(Car& c) {
   Spawn* sp = c.spawn;
   if (!sp) return;
-  if (sp->real) realcar::Destroy(sp->real);  // before its model is unloaded (no-op once the world destroyed it)
-  sp->real = nullptr;
   if (sp->fe) {
     UnlinkLights(*sp);  // before the CarRenderInfo that holds the pack goes
     if (At<void*>(sp->fe, kFeCri)) FECar_ReInit(sp->fe, nullptr, nullptr);  // deletes the CarRenderInfo (0x63A687)
@@ -509,7 +507,11 @@ void FreeSpawn(Car& c) {
   }
   if (sp->driver) GameFree(sp->driver);
   if (sp->collision) GameFree(sp->collision);
-  if (sp->handle) Loader_Unload(kLoader, nullptr, sp->handle);
+  // A real car is retired, never destroyed mid-race; it takes the model's handle along (unloaded when it is reused or
+  // destroyed with the world).
+  if (sp->real) realcar::Retire(sp->real, sp->handle);
+  else if (sp->handle) Loader_Unload(kLoader, nullptr, sp->handle);
+  sp->real = nullptr;
   if (sp->ride) _aligned_free(sp->ride);
   sp->~Spawn();
   _aligned_free(sp);
@@ -1136,8 +1138,6 @@ void CycleModel(int dir) {
     SyncFromReal(*c);
     sp.wantReal = true;
   }
-  if (sp.real) realcar::Destroy(sp.real);
-  sp.real = nullptr;
   // Drop the old car (its render info, then the ride) and load the next one into the same slot.
   if (sp.standin) At<void*>(sp.standin, kCri) = nullptr;
   if (sp.fe) {
@@ -1147,7 +1147,9 @@ void CycleModel(int dir) {
     GameFree(sp.fe);
     sp.fe = nullptr;
   }
-  if (sp.handle) Loader_Unload(kLoader, nullptr, sp.handle);
+  if (sp.real) realcar::Retire(sp.real, sp.handle);  // reused for the new model once it has loaded (Tick)
+  else if (sp.handle) Loader_Unload(kLoader, nullptr, sp.handle);
+  sp.real = nullptr;
   sp.handle = 0;
   c->car = nullptr;
   sp.model = model;
