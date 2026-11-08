@@ -40,6 +40,7 @@ u2_add_script(photomode NFSU2PhotoMode
   src/tags.cpp
   src/composite.cpp
   src/crowd.cpp
+  src/realcar.cpp
   src/wsfgamma.cpp
   src/photomode.rc
   ${SHADER_HEADERS})

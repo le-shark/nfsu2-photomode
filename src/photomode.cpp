@@ -16,6 +16,7 @@
 #include "capture.h"
 #include "composite.h"
 #include "crowd.h"
+#include "realcar.h"
 #include "composite_math.h"
 #include "focusprobe.h"
 #include "follow.h"
@@ -1771,6 +1772,27 @@ bool AimGround(Vec3* at) {
 
 void HandleCompositeKeys(float) {
   Input& in = g->input;
+  // Real-car spike (user 2026-11-08): B puts a real game car of the player's model where the camera aims, parked; it
+  // stays after photo mode closes (drive into it) until the race ends. Shift+B removes the last one.
+  if (in.KeyPressed('B') && g->menuScreen != MenuScreen::Main && !g->placing) {
+    char b[64];
+    if (in.KeyDown(VK_SHIFT)) {
+      realcar::RemoveLast();
+      std::snprintf(b, sizeof b, "%d real cars", realcar::Count());
+      Toast(b);
+    } else if (Vec3 at; !AimGround(&at)) {
+      Toast("Aim at the ground to place a car");
+    } else {
+      const CamPose cam = RigPose();
+      std::string why;
+      if (!realcar::Add(at, composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg, &why))
+        Toast(("No real car: " + why).c_str());
+      else {
+        std::snprintf(b, sizeof b, "%d real cars", realcar::Count());
+        Toast(b);
+      }
+    }
+  }
   // Delete: the chosen car, on the Composition screen and in move mode (not while one is being placed)
   if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main && ChosenCar()) RemoveChosen();
   // V, not G: NFSU2 Extra Options binds G to its headlight toggle (Off / Low / High, its INI [Hotkeys] Headlights = 71)
@@ -2407,6 +2429,7 @@ bool Install() {
   composite::RaiseCarMemory();
   composite::InstallDraw();
   crowd::Install();  // crowd spike: the people's shadows
+  realcar::Install();  // real-car spike (B in Composition)
   // Optional: without it photo mode still opens with its key.
   if (g->cfg.pauseMenuEntry && !pause::Install()) U2LOG("pause menu: no Photo Mode icon (see above)");
   if (!ok) {
