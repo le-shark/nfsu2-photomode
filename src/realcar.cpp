@@ -91,7 +91,7 @@ struct RealCar {
   uint8_t* car = nullptr;
   uint8_t* driver = nullptr;
   int slot = 0;
-  float centreLocal[3] = {};  // Car+0x60 - Car+0x50 in the car's rows, measured after the ctor (placing by origin)
+  float cg[3] = {};  // the model's centre of gravity offset, as the ground snap subtracts it (MeasureCg)
   float kmh = 0, steerDeg = 0;
   bool drove = false;  // held a speed since it was placed: brakes to a stop at speed 0
   // Removed from Composition but never destroyed mid-race (Retire): effects keep pointers to their Car (skid marks,
@@ -169,6 +169,7 @@ void Drive(RealCar& r) {
 // World update 0x5F0F00 thiscall(World, dt) ret 4 (0x5F0F6C), called once per world update at 0x60A032, after the
 // array loop's section (0x5F6CD0) and collider (0x5FBBE0) calls and before the bodies step; the same section call
 // follows it (0x60A040..0x60A053) [checked]. Our cars are not in the array, so their two calls are made here.
+void ApplyDrawOrigin(RealCar& r);  // below
 using WorldUpdateFn = void(__fastcall*)(void*, void*, float);
 WorldUpdateFn oWorldUpdate;
 void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
@@ -183,7 +184,9 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
   if (ours)
     for (RealCar& r : g_cars) {
       CarSection(r.car, nullptr);
-      if (!r.retired) LogChanges(r);
+      if (r.retired) continue;
+      if (At<int>(r.car, kMode) != kModePhysics) ApplyDrawOrigin(r);  // a snap may have run (section change)
+      LogChanges(r);
     }
 }
 
@@ -221,15 +224,26 @@ void ForgetSkids(const uint8_t* car) {
   if (cleared) U2LOG("realcar: %d skid marks let go of the car (of %d)", cleared, n);
 }
 
-// Where the centre of gravity sits from the drawn origin, in the car's own frame (Place).
-void MeasureCentre(RealCar& r) {
+// Where a car is drawn from (Car+0x50) depends on who wrote it last [checked]:
+// - the ground snap 0x5F5010 (ctor, teleport, section changes): Car+0x50 = Car+0x60 - cg, the model's centre-of-gravity
+//   offset NOT turned by the car's rows (0x5F5062..0x5F5085; cg = [Car+0x20] (CPI) +0..+8, or the mover's +0x1F0);
+// - the mode-3 mover's post step: Car+0x50 = Car+0x60 - rows x cg (0x5A2C60..0x5A2C9B, 0x43C9C0 -> 0x441000).
+// So a parked car (snap) and the same car once it drives (mover) are drawn 2 x cg apart when it faces away from +x:
+// [game] 2026-11-08 a car facing -178 deg jumped 0.6 m backwards on the first step of a photo (cg x 0.31). We draw parked
+// cars by the mover's rule too (ApplyDrawOrigin), so nothing moves when they start.
+void MeasureCg(RealCar& r) {  // right after a snap, before ApplyDrawOrigin
   const float* o = reinterpret_cast<const float*>(r.car + kPos);
   const float* c = reinterpret_cast<const float*>(r.car + kCentre);
+  for (int k = 0; k < 3; ++k) r.cg[k] = c[k] - o[k];
+  U2LOG("realcar %d: centre of gravity offset %.3f %.3f %.3f", r.slot + 1, r.cg[0], r.cg[1], r.cg[2]);
+}
+auto BuildDrawRows = Fn<void(__fastcall*)(void*, void*)>(0x592460);  // thiscall(Car+0x40): rows +0x90 -> +0xD0 [checked]
+void ApplyDrawOrigin(RealCar& r) {
   const float* m = reinterpret_cast<const float*>(r.car + kRows);
-  const float d[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
-  for (int k = 0; k < 3; ++k) r.centreLocal[k] = d[0] * m[k * 4] + d[1] * m[k * 4 + 1] + d[2] * m[k * 4 + 2];
-  U2LOG("realcar %d: centre from origin (car frame) %.3f %.3f %.3f", r.slot + 1, r.centreLocal[0], r.centreLocal[1],
-        r.centreLocal[2]);
+  const float* c = reinterpret_cast<const float*>(r.car + kCentre);
+  float* o = reinterpret_cast<float*>(r.car + kPos);
+  for (int k = 0; k < 3; ++k) o[k] = c[k] - (r.cg[0] * m[k] + r.cg[1] * m[4 + k] + r.cg[2] * m[8 + k]);
+  BuildDrawRows(r.car + 0x40, nullptr);
 }
 
 float RowsHeadingDeg(const uint8_t* car) {
@@ -249,7 +263,7 @@ float WrapDegF(float d) {
 // drawn pose is within 1 cm and 0.05 deg (3 tries at most). Height and tilt stay the ground snap's.
 void PlaceExact(RealCar& r, const Vec3& origin, float headingDeg, float speedMs) {
   const float a0 = headingDeg / 57.29578f;
-  const float* d = r.centreLocal;
+  const float* d = r.cg;  // yaw-only guess; the loop corrects the rest
   float cx = origin.x + d[0] * std::cos(a0) - d[1] * std::sin(a0);
   float cy = origin.y + d[0] * std::sin(a0) + d[1] * std::cos(a0);
   const float cz = origin.z + d[2] + 0.05f;
@@ -258,6 +272,7 @@ void PlaceExact(RealCar& r, const Vec3& origin, float headingDeg, float speedMs)
   for (; tries < 3; ++tries) {
     const float pos[3] = {cx, cy, cz};
     Teleport(r.car, nullptr, pos, speedMs, HeadingU16(h));
+    ApplyDrawOrigin(r);
     const float* o = reinterpret_cast<const float*>(r.car + kPos);
     ex = origin.x - o[0], ey = origin.y - o[1], eh = WrapDegF(headingDeg - RowsHeadingDeg(r.car));
     if (std::fabs(ex) < 0.01f && std::fabs(ey) < 0.01f && std::fabs(eh) < 0.05f) break;
@@ -301,7 +316,7 @@ uint8_t* Create(const void* ride, int skin, const Vec3& origin, float headingDeg
     if (uint8_t* body = At<uint8_t*>(old.car, kBody)) BodyOn(body, nullptr, 1);
     SetMovementMode(old.car, nullptr, kModeParked);
     CarSection(old.car, nullptr);
-    MeasureCentre(old);  // the new model's own offset
+    MeasureCg(old);  // the new model's own offset (SetRide snapped it)
     PlaceExact(old, origin, headingDeg, 0.f);
     U2LOG("realcar %d: reused for a new car (skin %d) heading %.0f", old.slot + 1, skin, headingDeg);
     LogChanges(old);
@@ -342,7 +357,7 @@ uint8_t* Create(const void* ride, int skin, const Vec3& origin, float headingDeg
   At<uint8_t*>(r.car, 4) = tail;
   SetMovementMode(r.car, nullptr, kModeParked);  // as 0x606571 for a non-player car outside class 3
   CarSection(r.car, nullptr);
-  MeasureCentre(r);
+  MeasureCg(r);
   PlaceExact(r, origin, headingDeg, 0.f);
   g_cars.push_back(r);
   const float* p = reinterpret_cast<const float*>(r.car + kPos);
@@ -386,7 +401,7 @@ void Turn(uint8_t* car, float headingDeg) {
   const float* c = reinterpret_cast<const float*>(r->car + kCentre);
   const float* o = reinterpret_cast<const float*>(r->car + kPos);
   const float a = headingDeg / 57.29578f;
-  const float* d = r->centreLocal;
+  const float* d = r->cg;
   const Vec3 origin{c[0] - (d[0] * std::cos(a) - d[1] * std::sin(a)), c[1] - (d[0] * std::sin(a) + d[1] * std::cos(a)), o[2]};
   PlaceExact(*r, origin, headingDeg, 0.f);
   r->drove = false;
