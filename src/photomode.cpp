@@ -72,20 +72,28 @@ enum class Scene { None, Race, Garage };
 // User 2026-11-08: Cover Model under it (the cover's model photo, Off by default; grey while Magazine is Off).
 // User 2026-11-08: Background under that (Off by default; races only): the player's car cut out over the cover's
 // background, as the game's covers put the car alone on it.
+// User 2026-11-08: the three moved to their own Magazine screen, opened by Enter on one Magazine row in the same place
+// (its value: the chosen magazine or Off), built as Composition's.
 // User 2026-10-22: Take Picture is the last row, Drive above it (MenuRow skips Drive when [PhotoMode] Drive = 0).
 // User 2026-10-31 (release): Wheel Angle, Rain Drops and Sound Effects, after Grid. Racer tags are key T only.
 // User 2026-11-04: Rain Drops and World Sound left the menu: keys R and M only, as T.
 // User 2026-11-07 (Composition, from the interface prototype tools/photomode_ui): Composition between Drive and Take
 // Picture opens its own screen: Add Car, Select Car; Select Car's Enter opens move mode with the car's own rows.
 enum Row { RowCamera, RowFocal, RowRoll, RowTarget, RowFocusMode, RowFocus, RowAperture, RowShutter, RowFollow, RowResolution,
-           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazine, RowCoverModel, RowBackground, RowDrive, RowComposition, RowTake, RowCount,
+           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazineMenu, RowDrive, RowComposition, RowTake, RowCount,
            // The Composition screens' rows (never in the main list; RowCount itself means "no row")
            RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading,
            RowCarRemove, RowKeepCars,
            // User 2026-11-08: people (crowd.h), placed and moved as cars are: Add Guy / Select Guy, and the guy's screen
-           RowAddGuy, RowSelectGuy, RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove, RowEnd };
-// Which screen the menu shows (SwitchMenu): the main list, Composition, a car's move mode, or a guy's screen.
-enum class MenuScreen { Main, Composition, Move, Guy };
+           RowAddGuy, RowSelectGuy, RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove,
+           // User 2026-11-08: the Magazine screen (Enter on the main list's Magazine row)
+           RowMagazine, RowCoverModel, RowBackground, RowEnd };
+// Which screen the menu shows (SwitchMenu): the main list, Composition, a car's move mode, a guy's screen, Magazine.
+enum class MenuScreen { Main, Composition, Move, Guy, Magazine };
+// Composition's screens: the free camera, Delete removing the chosen car or guy.
+bool IsCompositionScreen(MenuScreen s) {
+  return s == MenuScreen::Composition || s == MenuScreen::Move || s == MenuScreen::Guy;
+}
 
 constexpr float kMinFocusM = 0.3f, kMaxFocusM = 500;
 constexpr float kZoomRepeatFirst = 0.35f, kZoomRepeat = 0.12f;  // pad X / Y held
@@ -1197,7 +1205,7 @@ void Exit(const char* why, bool byPlayer = false) {
   const bool backToPause = byPlayer && g->fromPause && IsInGame();
   g->fromPause = false;
   // Composition's free camera: the Camera Mode from before it, also for the view kept for the next opening (SaveView)
-  if (g->menuScreen != MenuScreen::Main && g->rig.mode != g->modeBeforeComposition)
+  if (IsCompositionScreen(g->menuScreen) && g->rig.mode != g->modeBeforeComposition)
     g->rig.SetMode(g->modeBeforeComposition, g->anchor);
   g->menuScreen = MenuScreen::Main;
   // A guy being placed or moved goes with every other guy (crowd::Clear below): only a car's placing matters here.
@@ -1400,6 +1408,7 @@ const char* FooterText() {
     case MenuScreen::Move:
       return g->placing ? kFooterPlacing : CursorRow() == RowCarSpeed ? kFooterSpeed : kFooterBack;
     case MenuScreen::Guy: return g->placing ? kFooterPlacingGuy : kFooterBack;
+    case MenuScreen::Magazine: return kFooterBack;
     default: return g->padHint ? kFooterPad : kFooterKeys;
   }
 }
@@ -1416,6 +1425,7 @@ std::vector<int> RowsForScreen() {
     case MenuScreen::Composition: return {RowAddCar, RowSelectCar, RowAddGuy, RowSelectGuy, RowKeepCars};
     case MenuScreen::Move: return {RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading, RowCarRemove};
     case MenuScreen::Guy: return {RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove};
+    case MenuScreen::Magazine: return {RowMagazine, RowCoverModel, RowBackground};
     default: return RowsFor(g->scene);
   }
 }
@@ -1425,13 +1435,13 @@ std::vector<int> RowsForScreen() {
 // hitch on every change, and a grey Select Car could hold the cursor. The cursor goes to cursorRow.
 // Composition always uses the free camera (user 2026-11-07); the main list gets the previous mode back.
 void SwitchMenu(MenuScreen s, int cursorRow) {
-  if (s != MenuScreen::Main && g->menuScreen == MenuScreen::Main) {
+  if (IsCompositionScreen(s) && g->menuScreen == MenuScreen::Main) {
     g->modeBeforeComposition = g->rig.mode;
     if (g->rig.mode != RigMode::Free) {
       g->rig.SetMode(RigMode::Free, g->anchor);
       g->rangeCar = nullptr;
     }
-  } else if (s == MenuScreen::Main && g->menuScreen != MenuScreen::Main && g->rig.mode != g->modeBeforeComposition) {
+  } else if (s == MenuScreen::Main && IsCompositionScreen(g->menuScreen) && g->rig.mode != g->modeBeforeComposition) {
     g->rig.SetMode(g->modeBeforeComposition, g->anchor);
     g->rangeCar = nullptr;
   }
@@ -1800,6 +1810,7 @@ void Adjust(int row, int dir) {
       if (g->magazines.Load())
         for (int n = g->magazines.Count() + 1, i = Wrap(g->magazine + dir, n); ; i = Wrap(i + dir, n))
           if (i == 0 || g->magazines.Image(i, g->coverModel <= g->magazines.ModelCount(i) ? g->coverModel : 0)) {
+            if (g->coverBg) RestartPreview();  // another background (or none) in the samples (DrawBackdrop)
             g->magazine = i;
             if (g->coverModel > g->magazines.ModelCount(i)) g->coverModel = 0;  // kept while the next one has it
             if (g->coverBg > g->magazines.BackgroundCount(i)) g->coverBg = 0;
@@ -1818,6 +1829,7 @@ void Adjust(int row, int dir) {
       if (g->magazine) {
         g->coverBg = Wrap(g->coverBg + dir, g->magazines.BackgroundCount(g->magazine) + 1);
         g->bgOverlay.Free();
+        RestartPreview();  // the background is drawn into each sample (DrawBackdrop), so the mean holds the old one
       }
       break;
     default: break;
@@ -1825,7 +1837,8 @@ void Adjust(int row, int dir) {
 }
 
 bool IsActionRow(int row) {
-  return row == RowTake || row == RowDrive || row == RowComposition || row == RowCarRemove || row == RowCarMove ||
+  return row == RowTake || row == RowDrive || row == RowComposition || row == RowMagazineMenu || row == RowCarRemove ||
+         row == RowCarMove ||
          (row == RowAddCar && !g->placing) || row == RowGuyRemove || row == RowGuyMove || (row == RowAddGuy && !g->placing);
 }
 // The focus distance is shown live in every mode but only editable in Manual (native disabled row: grey, skipped).
@@ -1850,6 +1863,7 @@ void Activate(int row) {
   if (row == RowTake) StartCapture();
   else if (row == RowDrive) StartDrive();
   else if (row == RowComposition) SwitchMenu(MenuScreen::Composition, RowAddCar);
+  else if (row == RowMagazineMenu) SwitchMenu(MenuScreen::Magazine, RowMagazine);
   else if (row == RowAddCar) g->placing ? FinishPlacing(true) : StartPlacing();
   else if (row == RowSelectCar) {
     if (ChosenCar()) SwitchMenu(MenuScreen::Move, RowCarModel);
@@ -1876,12 +1890,12 @@ std::string RowLabel(int row) {
   static const char* names[RowCount] = {"Camera Mode", "Focal Length", "Roll",     "Focus Target",
                                         "Focus Mode", "Focus",        "Aperture", "Shutter Speed",
                                         "Shutter Follow", "Resolution", "Aspect Ratio", "Crop to Ratio", "Grid", "Wheel Angle",
-                                        "Watermark", "Watermark Pos.", "Magazine", "Cover Model", "Background",
+                                        "Watermark", "Watermark Pos.", "Magazine",
                                         "Drive", "Composition", "Take Picture"};
   static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",      "Move",
                                                  "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars",
                                                  "Add Guy", "Select Guy", "Type",       "Move",       "Heading",
-                                                 "Remove Guy"};
+                                                 "Remove Guy", "Magazine", "Cover Model", "Background"};
   if (row >= RowAddCar && row < RowEnd) return comp[row - RowAddCar];
   return row >= 0 && row < RowCount ? names[row] : "";
 }
@@ -1917,7 +1931,8 @@ std::string RowValue(int row) {
       break;
     case RowWatermark: return g->watermark < static_cast<int>(g->wm.size()) ? g->wm[g->watermark].name : "None";
     case RowWatermarkPos: return watermark::CornerName(g->wmCorner);
-    case RowMagazine: return g->magazines.Name(g->magazine);
+    case RowMagazine:
+    case RowMagazineMenu: return g->magazines.Name(g->magazine);
     case RowCoverModel: return g->magazines.ModelName(g->magazine, g->coverModel);
     case RowBackground:
       if (!g->coverBg) return "Off";
@@ -1980,6 +1995,7 @@ std::string TitleText() {
     case MenuScreen::Composition: return "Composition";
     case MenuScreen::Move: return ChosenCar() ? CarLabel(ChosenCar()) : "Composition";
     case MenuScreen::Guy: return HasGuy() ? GuyLabel(g->guy) : "Composition";
+    case MenuScreen::Magazine: return "Magazine";
     default: return "Photo Mode";
   }
 }
@@ -1992,6 +2008,7 @@ void MenuBack() {
   else if (g->menuScreen == MenuScreen::Move) SwitchMenu(MenuScreen::Composition, RowSelectCar);
   else if (g->menuScreen == MenuScreen::Guy) SwitchMenu(MenuScreen::Composition, RowSelectGuy);
   else if (g->menuScreen == MenuScreen::Composition) SwitchMenu(MenuScreen::Main, RowComposition);
+  else if (g->menuScreen == MenuScreen::Magazine) SwitchMenu(MenuScreen::Main, RowMagazineMenu);
   else Exit("menu back", true);
 }
 
@@ -2066,7 +2083,7 @@ void HandleCompositeKeys(float dt) {
   }
   // Delete: the chosen guy on its screen or with Select Guy under the cursor; else the chosen car, on the Composition
   // screen and in move mode (not while one is being placed). The crowd spike's V key is gone: Add Guy replaces it.
-  if (in.KeyPressed(VK_DELETE) && !g->placing && g->menuScreen != MenuScreen::Main) {
+  if (in.KeyPressed(VK_DELETE) && !g->placing && IsCompositionScreen(g->menuScreen)) {
     if (g->menuScreen == MenuScreen::Guy || (g->menuScreen == MenuScreen::Composition && CursorRow() == RowSelectGuy))
       RemoveChosenGuy();
     else if (ChosenCar())
