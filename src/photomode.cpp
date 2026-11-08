@@ -162,6 +162,7 @@ struct PhotoMode {
   bool uiHidden = false;
   bool grid = false;            // Grid row (grid.h): thirds lines on screen, never in the photo
   bool racerTags = false;       // key T: stays as left for the session (DrawTags)
+  bool tagsDrawn = false;       // this frame: racer tags (T) or Composition's chosen-car tag (ChosenTagWanted)
   bool rainDrops = true;        // key R: the drops on the lens (g_RainEnable, ApplyRain)
   // Wheel Angle row: only what is drawn (WheelScope), per car, forgotten on closing and on Drive.
   struct WheelSet { uint8_t* car; float deg; };
@@ -1894,6 +1895,7 @@ void LogPostExit(float dt) {
 }
 
 void UpdateTags();
+bool ChosenTagWanted();
 
 // The footer follows the last input (user 2026-11-02). Key, mouse button, wheel, a real mouse move, or a pad button or a
 // stick / trigger leaving centre; a stick held over a key press does not take the hint back. While closed only the
@@ -2095,7 +2097,9 @@ void Tick() {
   menu::SetInputBlocked(g->state == State::Capturing || g->backGuard > 0);
   SyncFooter();
   menu::Update(TitleText(), StatusText());
-  if (g->racerTags && !InGarage()) UpdateTags();
+  // The chosen car's tag shows without T (user 2026-11-08); the racers' tags only with it.
+  g->tagsDrawn = !InGarage() && (g->racerTags || ChosenTagWanted());
+  if (g->tagsDrawn) UpdateTags();
   g->lastDt = dt > 0 ? dt : g->lastDt;
 }
 
@@ -2103,11 +2107,19 @@ void Tick() {
 // A tag over each rival (tags.h), placed in the FE canvas: vertices go to clip space as x * [0x79AC10] - 1,
 // -(y * [0x79AC14] - 1) around the canvas centre (fe-rendering.md), so canvas = ndc / those. The Focus Target's is green.
 constexpr uintptr_t kFeScaleX = 0x79AC10, kFeScaleY = 0x79AC14;
+// Composition: the selected spawned car carries its name while Select Car has the cursor and on its own screen.
+bool ChosenTagWanted() {
+  if (g->state == State::Off) return false;
+  const composite::Car* c = ChosenCar();
+  return c && c->car && (g->menuScreen == MenuScreen::Move ||
+                         (g->menuScreen == MenuScreen::Composition && !g->placing && CursorRow() == RowSelectCar));
+}
+
 void UpdateTags() {
   if (!g->viewProjValid) return;
   tags::Begin();
   RacerCar cars[kMaxCars];
-  const int n = RacerCars(cars, kMaxCars);
+  const int n = g->racerTags ? RacerCars(cars, kMaxCars) : 0;
   for (int i = 0; i < n; ++i) {
     if (cars[i].racer <= 0) continue;  // rivals only
     const CarPose car = PoseOf(cars[i].car, CarPosition(cars[i].car));
@@ -2123,8 +2135,7 @@ void UpdateTags() {
   // Composition: the chosen car's name while Select Car has the cursor and in move mode (user 2026-11-07), green as a
   // chosen tag. Its menu car exists once loaded (null before).
   const composite::Car* c = ChosenCar();
-  const bool tagChosen = c && c->car && (g->menuScreen == MenuScreen::Move ||
-                                        (g->menuScreen == MenuScreen::Composition && !g->placing && CursorRow() == RowSelectCar));
+  const bool tagChosen = ChosenTagWanted();
   {  // when it shows and when not, once per change (user 2026-11-08: the chosen car's tag never showed)
     static int last = -1;
     const int now = tagChosen ? 1 : 0;
@@ -2335,7 +2346,7 @@ void __fastcall FeRenderDetour(void* feng, void* edx) {
   for (auto p = feng::FirstActivePackage(); p && n < 64; p = feng::NextPackage(p)) {
     if (menu::IsMenuPackage(feng::PackageName(p)) && !hideMenu) continue;
     // Tags stay with the menu hidden (H), like the grid; never in a photo.
-    if (tags::IsPackage(feng::PackageName(p)) && g->racerTags) continue;
+    if (tags::IsPackage(feng::PackageName(p)) && g->tagsDrawn) continue;
     pkgs[n] = p;
     saved[n] = feng::PackageObjects(p);
     feng::PackageObjects(p) = nullptr;
