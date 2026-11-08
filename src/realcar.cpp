@@ -180,6 +180,21 @@ void __fastcall WorldDtorDetour(void* world, void* edx) {
   g_world = nullptr;
 }
 
+// Skid marks keep their car. A wheel's skid generator (wheel object +0x198, 0x59DE69) makes a mark with 0x5E6D80 ->
+// 0x5E6CC0, which stores the Car at mark+0x24 (0x5E6CDF) and links the mark into the list 0x88F270 (head +0 first,
+// mark +0 / +4 links, 0x5E6E48..0x5E6E5C) [checked]. The draw loop 0x5D7D70 reads mark+0x24 for the car's view mask
+// (Car+0x5B4, 0x5D7D84) and skips that test when it is 0 (0x5D7D76) [checked]; no other reader in the skid code
+// (0x5E6400..0x5E6E00, 0x5D30D0). The game never destroys a Car mid-race, so nothing clears it: [game] 2026-11-08 a car
+// that had skidded was removed and the next frame read its freed Car+0x5B4 at 0x5D7D84. Its marks stay on the road,
+// drawn in every view.
+void ForgetSkids(const uint8_t* car) {
+  auto head = reinterpret_cast<uint8_t*>(0x88F270);
+  int n = 0, cleared = 0;
+  for (uint8_t* m = At<uint8_t*>(head, 0); m && m != head && n < 100000; m = At<uint8_t*>(m, 0), ++n)
+    if (At<const uint8_t*>(m, 0x24) == car) At<const uint8_t*>(m, 0x24) = nullptr, ++cleared;
+  if (cleared) U2LOG("realcar: %d skid marks let go of the car (of %d)", cleared, n);
+}
+
 int FreeSlot() {
   for (int k = 0; k < kSlots; ++k) {
     bool used = false;
@@ -259,6 +274,7 @@ void Destroy(uint8_t* car) {
   uint8_t* prev = At<uint8_t*>(r->car, 4);
   At<uint8_t*>(prev, 0) = next;
   At<uint8_t*>(next, 4) = prev;
+  ForgetSkids(r->car);
   Car_dtor(r->car, nullptr);
   GameFree(r->car);
   GameFree(r->driver);
