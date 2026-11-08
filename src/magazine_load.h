@@ -21,6 +21,10 @@ class Library {
   std::shared_ptr<const watermark::Image> Image(int i, int model);
   int ModelCount(int i) const;
   std::string ModelName(int i, int model);  // "Off" for 0
+  // The cover's backgrounds (Background row; the game names none: "1".."n"), opaque kCoverW x kCoverH, decoded on first
+  // use; only the last one asked is kept.
+  int BackgroundCount(int i) const;
+  std::shared_ptr<const watermark::Image> Background(int i, int k);
 
  private:
   struct Entry {
@@ -36,6 +40,8 @@ class Library {
   std::vector<Entry> covers_;
   std::shared_ptr<const watermark::Image> image_;
   int imageCover_ = 0, imageModel_ = 0;
+  std::shared_ptr<const watermark::Image> back_;
+  uint32_t backHash_ = 0;
   std::vector<std::pair<uint32_t, std::string>> modelNames_;
 };
 

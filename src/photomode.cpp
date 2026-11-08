@@ -70,13 +70,15 @@ enum class Scene { None, Race, Garage };
 // User 2026-11-08: Magazine (default Off) under Watermark Pos.: a game magazine / DVD cover over the photo, cropped to
 // its shape; Aspect Ratio, Crop to Ratio, Watermark and Watermark Pos. are grey meanwhile and keep their values.
 // User 2026-11-08: Cover Model under it (the cover's model photo, Off by default; grey while Magazine is Off).
+// User 2026-11-08: Background under that (Off by default; races only): the player's car cut out over the cover's
+// background, as the game's covers put the car alone on it.
 // User 2026-10-22: Take Picture is the last row, Drive above it (MenuRow skips Drive when [PhotoMode] Drive = 0).
 // User 2026-10-31 (release): Wheel Angle, Rain Drops and Sound Effects, after Grid. Racer tags are key T only.
 // User 2026-11-04: Rain Drops and World Sound left the menu: keys R and M only, as T.
 // User 2026-11-07 (Composition, from the interface prototype tools/photomode_ui): Composition between Drive and Take
 // Picture opens its own screen: Add Car, Select Car; Select Car's Enter opens move mode with the car's own rows.
 enum Row { RowCamera, RowFocal, RowRoll, RowTarget, RowFocusMode, RowFocus, RowAperture, RowShutter, RowFollow, RowResolution,
-           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazine, RowCoverModel, RowDrive, RowComposition, RowTake, RowCount,
+           RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazine, RowCoverModel, RowBackground, RowDrive, RowComposition, RowTake, RowCount,
            // The Composition screens' rows (never in the main list; RowCount itself means "no row")
            RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading,
            RowCarRemove, RowKeepCars,
@@ -211,6 +213,8 @@ struct PhotoMode {
   // Magazine row (magazine_load.h): 0 Off, else a cover of the game's magazines; read from the game's files at the row's first change.
   int magazine = 0;
   int coverModel = 0;           // Cover Model row: 0 Off, else the magazine's model 1..n (magazine_load.h)
+  int coverBg = 0;              // Background row: 0 Off, else the magazine's background 1..n
+  watermark::Overlay bgOverlay;
   magazine::Library magazines;
   watermark::Overlay magOverlay;
   bool driving = false;         // Drive: the world runs and the car takes the driving keys (StartDrive)
@@ -1180,10 +1184,12 @@ void FreeProbeAndOverlays() {
   g->probeStage = 0;
   g->wmOverlay.Free();
   g->magOverlay.Free();
+  g->bgOverlay.Free();
   g->quadOverlay.Free();
 }
 
 composite::Car* ChosenCar();  // Composition (below)
+bool BackgroundAllowed();     // Magazine Background (below)
 
 // Closed by the player (not by the game pausing or leaving gameplay) after opening from the pause menu: back there.
 void Exit(const char* why, bool byPlayer = false) {
@@ -1283,6 +1289,7 @@ void StartCapture() {
   p.crop = g->magazine || (g->aspect && g->crop);
   p.magazine = g->magazine;
   p.coverModel = g->coverModel;
+  p.coverBg = BackgroundAllowed() ? g->coverBg : 0;
   if (p.sample.tiles > 1) {
     // 2x: supersampled in one pass (motion blur works); tiles only when the targets don't fit. The probe's targets and
     // the held copies are not needed meanwhile (7-10 bytes a pixel; rebuilt on demand).
@@ -1699,6 +1706,9 @@ void SelectNextCar(int dir) {
 
 // ---- menu -----------------------------------------------------------------------------------
 // Menu rows are read-only while the shutter is open: the exposure uses the settings it started with.
+// Background: a magazine, in a race (the cut-out car is a World Car; the garage has FE cars), the mask pass installed.
+bool BackgroundAllowed() { return g->magazine != 0 && g->scene == Scene::Race && composite::MaskReady(); }
+
 // Magazine on: the shape and the marks are the cover's (user 2026-11-08); the rows keep their values for Off.
 bool GreyedByMagazine(int row) {
   return magazine::GreyedByMagazine(g->magazine, row == RowAspect || row == RowCrop || row == RowWatermark ||
@@ -1792,6 +1802,8 @@ void Adjust(int row, int dir) {
           if (i == 0 || g->magazines.Image(i, g->coverModel <= g->magazines.ModelCount(i) ? g->coverModel : 0)) {
             g->magazine = i;
             if (g->coverModel > g->magazines.ModelCount(i)) g->coverModel = 0;  // kept while the next one has it
+            if (g->coverBg > g->magazines.BackgroundCount(i)) g->coverBg = 0;
+            g->bgOverlay.Free();
             g->magOverlay.Free();  // its texture is keyed by the image's address, which a new cover may reuse
             break;
           }
@@ -1800,6 +1812,12 @@ void Adjust(int row, int dir) {
       if (g->magazine) {
         g->coverModel = Wrap(g->coverModel + dir, g->magazines.ModelCount(g->magazine) + 1);
         g->magOverlay.Free();
+      }
+      break;
+    case RowBackground:  // only with a magazine, in a race (IsRowEnabled)
+      if (g->magazine) {
+        g->coverBg = Wrap(g->coverBg + dir, g->magazines.BackgroundCount(g->magazine) + 1);
+        g->bgOverlay.Free();
       }
       break;
     default: break;
@@ -1821,6 +1839,7 @@ bool IsRowEnabled(int row) {
   if (row == RowFocus) return g->focusMode == FocusMode::Manual;
   if (GreyedByMagazine(row)) return false;
   if (row == RowCoverModel) return g->magazine != 0 && g->magazines.ModelCount(g->magazine) > 0;
+  if (row == RowBackground) return BackgroundAllowed() && g->magazines.BackgroundCount(g->magazine) > 0;
   if (row == RowWatermarkPos) return g->watermark != 0;
   if (row == RowCrop) return g->aspect != 0;
   return true;
@@ -1857,7 +1876,7 @@ std::string RowLabel(int row) {
   static const char* names[RowCount] = {"Camera Mode", "Focal Length", "Roll",     "Focus Target",
                                         "Focus Mode", "Focus",        "Aperture", "Shutter Speed",
                                         "Shutter Follow", "Resolution", "Aspect Ratio", "Crop to Ratio", "Grid", "Wheel Angle",
-                                        "Watermark", "Watermark Pos.", "Magazine", "Cover Model",
+                                        "Watermark", "Watermark Pos.", "Magazine", "Cover Model", "Background",
                                         "Drive", "Composition", "Take Picture"};
   static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",      "Move",
                                                  "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars",
@@ -1900,6 +1919,10 @@ std::string RowValue(int row) {
     case RowWatermarkPos: return watermark::CornerName(g->wmCorner);
     case RowMagazine: return g->magazines.Name(g->magazine);
     case RowCoverModel: return g->magazines.ModelName(g->magazine, g->coverModel);
+    case RowBackground:
+      if (!g->coverBg) return "Off";
+      std::snprintf(b, sizeof b, "%d", g->coverBg);  // the game names none (CAE_BG_01..03)
+      break;
     case RowAddCar: return g->placing && !g->placingGuy ? CarLabel(ChosenCar()) : "";
     case RowAddGuy: return g->placing && g->placingGuy ? GuyLabel(g->guy) : "";
     case RowSelectGuy: return g->placing ? "" : GuyLabel(g->guy);
@@ -2399,6 +2422,39 @@ void __cdecl FrameDetour() {
   oFrame();
 }
 
+// Magazine Background (user 2026-11-08), into the frame just rendered, before its sample is taken: the cover's
+// background over the photo area wherever the stencil has no kCarMaskBit, so only the player's car is left of the scene
+// (composite.h SetMaskCar drew it into the stencil after the car flush, with this frame's camera, jitter and time, so
+// every sample, 2x, tile, motion blur and depth-of-field frame cuts out its own car). The target is the whole image at
+// 2x, a tile of it with tiles, else the screen; its depth-stencil is RT0's (the 2x one while 2x renders).
+void DrawBackdrop(IDirect3DDevice9* dev, bool super) {
+  const bool capturing = g->state == State::Capturing;
+  const int mag = capturing ? g->capture.Params().magazine : g->magazine;
+  const int bg = capturing ? g->capture.Params().coverBg : (BackgroundAllowed() ? g->coverBg : 0);
+  if (!mag || !bg) return;
+  auto img = g->magazines.Background(mag, bg);
+  auto* ds = Var<IDirect3DSurface9*>(addr::RT0Depth);
+  IDirect3DSurface9* rt = nullptr;
+  if (!img || !ds || FAILED(dev->GetRenderTarget(0, &rt)) || !rt) return;
+  D3DSURFACE_DESC d;
+  const bool ok = SUCCEEDED(rt->GetDesc(&d));
+  rt->Release();
+  if (!ok) return;
+  int w = static_cast<int>(d.Width), h = static_cast<int>(d.Height), ox = 0, oy = 0;
+  const int tiles = g->capture.Params().sample.tiles;
+  if (capturing && tiles > 1 && !super) {
+    const int t = g->capture.Tile();
+    ox = (t % tiles) * w;
+    oy = (t / tiles) * h;
+    w *= tiles;
+    h *= tiles;
+  }
+  const frame::Rect area = frame::Fit(w, h, frame::kMagazine);
+  const watermark::Rect a{static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.w),
+                          static_cast<float>(area.h)};
+  g->bgOverlay.DrawRect(dev, img.get(), a, ox, oy, ds, composite::kCarMaskBit);
+}
+
 // Into the current render target (the finished 3D frame under the menu, or a photo's resolve target), after the
 // sample was taken and the mean drawn:
 // - the Aspect Ratio bars (user 2026-10-21, solid black) and the watermark (user 2026-10-20) in the photo area. For a
@@ -2493,9 +2549,16 @@ void __cdecl Render3DDetour() {
     g->accum.Reset();
     g->resetBeforeSample = false;
   }
+  // Background: the player's car into the stencil after the car flush (composite.h); none in the probe frame above.
+  const bool backdrop = BackgroundAllowed() || (g->state == State::Capturing && g->capture.Params().coverBg);
+  composite::SetMaskCar(backdrop ? PlayerCar() : nullptr);
+  struct MaskOff {
+    ~MaskOff() { composite::SetMaskCar(nullptr); }
+  } maskOff;
   if ((super || noMsaa) && (g->frame.sample || g->frame.warm)) {
     g->super.Begin(dev);
     oRender3D();
+    DrawBackdrop(dev, super);
     if (g->frame.sample) (super ? g->bigAccum : g->accum).AddSample(dev);
     const bool warm = g->frame.warm;
     g->frame.sample = g->frame.warm = false;
@@ -2505,6 +2568,7 @@ void __cdecl Render3DDetour() {
     if (warm && g->accum.Count() == 0) g->super.Blit(dev);
   } else {
     oRender3D();
+    DrawBackdrop(dev, false);
   }
   if (g->state == State::Off) return;
   if (!g->accum.Created() || !g->accum.Ensure(dev)) return DrawOverlays(dev);  // made by the preview or StartCapture

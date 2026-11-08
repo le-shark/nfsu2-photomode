@@ -685,11 +685,16 @@ TEST(MagazineParsesCoverRecords) {
   put(egt + 4, StringHash("MAGAZINE_SETUP_EGT"));
   put(egt + 0x10, 2), put(egt + 0x30, 0x53F231E5), put(egt + 0x34, 0x53F231E6);
   put(egt + 0x14, 3), put(egt + 0x38, 0x071EC488), put(egt + 0x3C, 0x24FF5C00), put(egt + 0x40, 0x4DCBEE81);
+  put(egt + 0x0C, 1), put(egt + 0x24, 0x0C4ACC47);  // one background
+  put(it + 0x0C, 3), put(it + 0x24, 0x0ED220E4), put(it + 0x28, 0x0ED220E5), put(it + 0x2C, 0x0ED220E6);
   put(kRecordsAt + 3 * kRecordSize + 4, 0x12345678);  // a wrong key: left out
   const std::vector<Cover> c = ParseCovers(d.data(), d.size());
   CHECK(c.size() == 8);
   CHECK(c[0].record == 1 && c[0].mast == 0x53F231E5 && c[0].extra == 0 && c[0].models.size() == 3);
   CHECK(c[1].mast == 0x53F231E6 && c[1].models[2] == 0x4DCBEE81);
+  CHECK(c[0].backgrounds.size() == 1 && c[0].backgrounds[0] == 0x0C4ACC47);
+  CHECK(c[2].backgrounds.size() == 3 && c[2].backgrounds[2] == 0x0ED220E6);
+  CHECK(c[6].backgrounds.empty());
   CHECK(c[2].record == 2 && c[2].mast == 0x311FC842 && c[2].extra == 0x10675CE7);
   CHECK(c[3].mast == 0x311FC842 && c[3].extra == 0x10675CE8);  // masthead 1 with extra 2: the game picks them apart
   CHECK(c[5].variant == 3 && c[5].mast == 0x311FC843 && c[5].extra == 0x10675CE8 && c[5].models.empty());
@@ -770,4 +775,35 @@ TEST(MagazinePalettisedAndModelNames) {
   CHECK(ModelLabel("ST_JAMIE_02", "ST_MASTHEAD_01") == "Jamie");
   CHECK(ModelLabel("CAE_CRYSTAL_01", "SS_MASTHEAD_01").empty());  // another magazine's prefix
   CHECK(ModelLabel("CAE_CRYSTAL_01", "CAE_BG_01").empty());       // not a masthead
+}
+
+TEST(MagazineDxt1AndOpaqueBackground) {
+  using namespace magazine;
+  // Four-colour block (c0 > c1): red over blue, index i % 4. Three-colour block (c0 <= c1): index 3 is transparent.
+  uint8_t b[16];
+  const uint16_t red = 0xF800, blue = 0x001F;
+  std::memcpy(b, &red, 2), std::memcpy(b + 2, &blue, 2);
+  uint32_t idx = 0;
+  for (int i = 0; i < 16; ++i) idx |= static_cast<uint32_t>(i % 4) << (2 * i);
+  std::memcpy(b + 4, &idx, 4);
+  std::memcpy(b + 8, &blue, 2), std::memcpy(b + 10, &red, 2), std::memcpy(b + 12, &idx, 4);
+  uint8_t px[8 * 4 * 4];
+  DecodeDxt1(b, 8, 4, px);  // two blocks side by side
+  CHECK(px[0] == 255 && px[2] == 0 && px[3] == 255);                 // block 0 texel 0: red
+  CHECK(px[2 * 4] == 170 && px[2 * 4 + 2] == 85 && px[2 * 4 + 3] == 255);  // 2/3 red
+  CHECK(px[3 * 4 + 3] == 255);                                       // index 3 opaque in the four-colour mode
+  const uint8_t* q = px + 4 * 4;                                     // block 1 (x = 4)
+  CHECK(q[0] == 0 && q[2] == 255);                                   // blue
+  CHECK(q[2 * 4] == 127 && q[2 * 4 + 2] == 127 && q[2 * 4 + 3] == 255);  // half way
+  CHECK(q[3 * 4 + 3] == 0 && q[3 * 4] == 0);                         // transparent black
+  // OpaqueFromLeft: a transparent last column takes its left neighbour; everything ends opaque.
+  std::vector<uint8_t> img(static_cast<size_t>(kCoverW) * kCoverH * 4, 0);
+  for (int y = 0; y < kCoverH; ++y)
+    for (int x = 0; x < kCoverW - 1; ++x) {
+      uint8_t* p = &img[(static_cast<size_t>(y) * kCoverW + x) * 4];
+      p[0] = 40, p[1] = 50, p[2] = 60, p[3] = 255;
+    }
+  OpaqueFromLeft(&img);
+  const uint8_t* last = &img[(static_cast<size_t>(7) * kCoverW + kCoverW - 1) * 4];
+  CHECK(last[0] == 40 && last[1] == 50 && last[2] == 60 && last[3] == 255);
 }

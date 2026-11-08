@@ -69,10 +69,13 @@ bool Library::Load() {
       U2LOG("magazine: %s cover %d: a texture is not in the pack; left out", Titles()[c.record].code, c.variant + 1);
       continue;
     }
-    std::vector<uint32_t> models;
+    std::vector<uint32_t> models, backs;
     for (uint32_t m : c.models)
       if (Find(m)) models.push_back(m);
+    for (uint32_t b : c.backgrounds)
+      if (Find(b)) backs.push_back(b);
     c.models = models;
+    c.backgrounds = backs;
     const std::string label = std::string("MAGAZINE_SETUP_") + Titles()[c.record].code + "_TITLE";
     const char* s = GameString(StringHash(label.c_str()));
     std::string title = MenuText(s ? s : Titles()[c.record].english);
@@ -104,14 +107,17 @@ bool Library::DecodeTexture(uint32_t hash, std::vector<uint8_t>* rgba, std::stri
   TexInfo t;
   const size_t n = static_cast<size_t>(kTexSize) * kTexSize;
   if (!EntryInfo(dec, &t) || t.w != kTexSize || t.h != kTexSize ||
-      !((t.format == 0x24 && dec.size() >= n + 0x9C) || (t.format == 0x08 && dec.size() >= n + 1024 + 0x9C))) {
-    U2LOG("magazine: texture %08X is %dx%d format 0x%02X, not 512x512 DXT3 or 8-bit; skipped", hash, t.w, t.h, t.format);
+      !((t.format == 0x24 && dec.size() >= n + 0x9C) || (t.format == 0x22 && dec.size() >= n / 2 + 0x9C) ||
+        (t.format == 0x08 && dec.size() >= n + 1024 + 0x9C))) {
+    U2LOG("magazine: texture %08X is %dx%d format 0x%02X, not 512x512 DXT1 / DXT3 / 8-bit; skipped", hash, t.w, t.h,
+          t.format);
     return false;
   }
   if (name) *name = t.name;
   if (!rgba) return true;
   rgba->resize(n * 4);
   if (t.format == 0x24) DecodeDxt3(dec.data(), kTexSize, kTexSize, rgba->data());
+  else if (t.format == 0x22) DecodeDxt1(dec.data(), kTexSize, kTexSize, rgba->data());
   else DecodeP8(dec.data(), kTexSize, kTexSize, rgba->data());
   return true;
 }
@@ -143,6 +149,34 @@ std::shared_ptr<const watermark::Image> Library::Image(int i, int model) {
 
 const char* Library::Name(int i) const {
   return i >= 1 && i <= static_cast<int>(covers_.size()) ? covers_[i - 1].name.c_str() : "Off";
+}
+
+int Library::BackgroundCount(int i) const {
+  return i >= 1 && i <= static_cast<int>(covers_.size()) ? static_cast<int>(covers_[i - 1].cover.backgrounds.size())
+                                                         : 0;
+}
+
+std::shared_ptr<const watermark::Image> Library::Background(int i, int k) {
+  if (k < 1 || k > BackgroundCount(i)) return nullptr;
+  const uint32_t h = covers_[i - 1].cover.backgrounds[k - 1];
+  if (back_ && backHash_ == h) return back_;
+  std::vector<uint8_t> tex;
+  if (!DecodeTexture(h, &tex)) {
+    U2LOG("magazine: background %08X could not be decoded", h);
+    return nullptr;
+  }
+  auto img = std::make_shared<watermark::Image>();
+  img->w = kCoverW;
+  img->h = kCoverH;
+  img->rgba.resize(static_cast<size_t>(kCoverW) * kCoverH * 4);
+  for (int y = 0; y < kCoverH; ++y)
+    std::memcpy(&img->rgba[static_cast<size_t>(y) * kCoverW * 4], &tex[static_cast<size_t>(y) * kTexSize * 4],
+                static_cast<size_t>(kCoverW) * 4);
+  OpaqueFromLeft(&img->rgba);
+  U2LOG("magazine: background %08X ready", h);
+  back_ = img;
+  backHash_ = h;
+  return img;
 }
 
 int Library::ModelCount(int i) const {

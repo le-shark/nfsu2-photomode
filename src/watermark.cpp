@@ -149,10 +149,19 @@ void Overlay::Draw(IDirect3DDevice9* dev, const Mark& m, Corner c, const Rect& a
   if (m.image) DrawRect(dev, m.image.get(), Place(m, area, imageH, c), offX, offY);
 }
 
-void Overlay::DrawRect(IDirect3DDevice9* dev, const Image* img, Rect r, int offX, int offY) {
+void Overlay::DrawRect(IDirect3DDevice9* dev, const Image* img, Rect r, int offX, int offY, IDirect3DSurface9* stencilDs,
+                       unsigned stencilBits) {
   if (!dev || !img || !Ensure(dev, img)) return;
   overlay::Scope scope(dev, state_, overlay::Kind::Textured);
   if (!scope.Ok()) return;
+  if (stencilDs) {  // Z stays off; the scope puts the depth-stencil and these states back (overlay.cpp SetStates)
+    dev->SetDepthStencilSurface(stencilDs);
+    dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+    dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_EQUAL);
+    dev->SetRenderState(D3DRS_STENCILREF, 0);
+    dev->SetRenderState(D3DRS_STENCILMASK, stencilBits);
+    dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+  }
   r.x -= offX;
   r.y -= offY;
   if (r.x + r.w <= 0 || r.y + r.h <= 0 || r.x >= scope.Width() || r.y >= scope.Height()) return;  // not in this part

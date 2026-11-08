@@ -91,6 +91,14 @@ bool InstallDraw();
 // The exposure time the draw uses this frame, and whether photo mode is open in a race.
 void SetDrawState(bool active, float t);
 
+// Magazine Background (user 2026-11-08): each frame `car` (a World Car, or null for none) is drawn once more right after
+// the car flush, into the stencil only: kCarMaskBit set where it covers the screen, whatever stands in front of it; the
+// rest of the stencil cleared. The bit lasts to the end of Render3D (the game's 3D passes set no stencil state:
+// verified-in-binary.md "Depth/stencil"). MaskReady: the pass after the car flush is installed.
+constexpr unsigned kCarMaskBit = 0x80;
+void SetMaskCar(uint8_t* car);
+bool MaskReady();
+
 // For the length of one Render3D call: every borrowed car drawn at time t. Put back on destruction.
 class Scope {
  public:

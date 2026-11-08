@@ -839,13 +839,40 @@ void __cdecl FlaresDetour(void* view, int type) {
 constexpr uintptr_t kFlushQueue = 0x5CF420, kAfterCarFlush = 0x5CB3FD, kDipSite = 0x5CF7C3, kDpupSite = 0x5CF866;
 using FlushFn = void(__cdecl*)();
 const FlushFn Flush = reinterpret_cast<FlushFn>(kFlushQueue);  // through any mod's hook on it
-int g_ghostRound = 0;  // 0 off, 1 depth, 2 blended
+int g_ghostRound = 0;  // 0 off, 1 depth, 2 blended, 3 the Background mask (stencil only)
 int g_ghostPass = 0;   // the flush loop's pass index at the draw (esi)
 
 HRESULT __stdcall GhostDip(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT base, UINT minIdx, UINT nv, UINT start, UINT pc) {
   if (!g_ghostRound) return d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
   if (g_ghostPass != 0) return S_OK;  // p1: the DOF depth in alpha, left as the world behind has it
   HRESULT hr;
+  if (g_ghostRound == 3) {
+    // The silhouette whatever is in front (ZFUNC ALWAYS), no colour, no depth; the stencil bit written. Put back as the
+    // car effect's p0 has them (ZFUNC LESSEQUAL, ColorWriteEnable 7: verified-in-binary.md "IDI_CAR_FX structure"),
+    // depth writes on (the ghost's depth round relies on them being on in the car flush) and the stencil off as the game
+    // keeps it.
+    d->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    d->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+    d->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+    d->SetRenderState(D3DRS_STENCILREF, kCarMaskBit);
+    d->SetRenderState(D3DRS_STENCILWRITEMASK, kCarMaskBit);
+    d->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+    d->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_REPLACE);
+    d->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_REPLACE);
+    hr = d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
+    d->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+    d->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+    d->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+    d->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFFFFFFFF);
+    d->SetRenderState(D3DRS_STENCILREF, 0);
+    d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 7);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    return hr;
+  }
   if (g_ghostRound == 1) {
     d->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
     hr = d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
@@ -872,11 +899,46 @@ __declspec(naked) void GhostDipThunk() {
 }
 
 HRESULT __stdcall GhostDpup(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT pc, const void* data, UINT stride) {
-  if (g_ghostRound == 1) return S_OK;  // the shadow once, in the blended round
+  if (g_ghostRound == 1 || g_ghostRound == 3) return S_OK;  // the shadow once, in the blended round; never in the mask
   return d->DrawPrimitiveUP(t, pc, data, stride);
 }
 
+// ---- the Background mask (composite.h SetMaskCar): the car drawn as the car pass draws a World car (0x6317B2..0x631881)
+// [checked]: skipped unless Car+0x550 (active) and the view's bit in Car+0x5B4 (view id eView+4); wheels from
+// 0x5F6820 thiscall(car; spin+steer[4], steer[4], view id) ret 0xC and 0x5EC7F0 thiscall(car; render wheels[4], view id)
+// ret 8, which write only their outputs (0x5F6849..0x5F6B98, 0x5EC9F4..0x5ECAB0); position / body Car+0x5A0 / +0x560
+// when the view's bit is in Car+0x5B0, else Car+0x50 / +0xD0; then Render 0x620AE0 with the race's arguments, or
+// 0x6162E0 for a traffic DriverInfo (Car+0x14 -> +4 == 3), which the mask does not need (the cover car is the player's).
+uint8_t* g_maskCar = nullptr;
+bool g_maskInstalled = false;
+auto WheelMatrices = Fn<void(__fastcall*)(void*, void*, float*, float*, int)>(0x5F6820);
+auto RenderWheels = Fn<void(__fastcall*)(void*, void*, float*, int)>(0x5EC7F0);
+
+void MaskPass() {
+  uint8_t* car = g_maskCar;
+  IDirect3DDevice9* dev = Device();
+  if (!car || !dev) return;
+  dev->Clear(0, nullptr, D3DCLEAR_STENCIL, 0, 1.0f, 0);  // no car on screen: no mask, the background everywhere
+  if (!g_lastCarView || !At<uint8_t>(car, 0x550)) return;
+  uint8_t* cri = At<uint8_t*>(car, 0x554);
+  uint8_t* di = At<uint8_t*>(car, 0x14);
+  if (!cri || !di || At<int>(di, 4) == 3) return;
+  const int view = At<int>(static_cast<uint8_t*>(g_lastCarView), 4);
+  if (view < 0 || view > 31 || !(At<uint32_t>(car, 0x5B4) & (1u << view))) return;
+  alignas(16) float spinSteer[64], steer[64], render[64];
+  WheelMatrices(car, nullptr, spinSteer, steer, view);
+  RenderWheels(car, nullptr, render, view);
+  const bool alt = (At<uint32_t>(car, 0x5B0) & (1u << view)) != 0;
+  g_ghostRound = 3;
+  CarRender(cri, nullptr, g_lastCarView, reinterpret_cast<const void*>(kRenderArg2),
+            reinterpret_cast<const float*>(car + (alt ? 0x5A0 : 0x50)), reinterpret_cast<const float*>(car + (alt ? 0x560 : 0xD0)),
+            spinSteer, steer, render, 0, 0, 0, Var<int>(kRenderArg11), Var<int>(kRenderArg12));
+  Flush();
+  g_ghostRound = 0;
+}
+
 void __cdecl GhostPass() {
+  MaskPass();
   if (!Active() || !g_lastCarView) return;
   for (Car& c : s.cars) {
     if (!Drawable(c) || !c.ghost) continue;
@@ -937,8 +999,16 @@ void InstallGhost() {
   const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&AfterCarFlushThunk) - (kAfterCarFlush + 5));
   std::memcpy(b + 1, &rel, 4);
   mem::WriteBytes(kAfterCarFlush, b, sizeof b);
+  g_maskInstalled = true;
   U2LOG("composite: ghost pass ready (after the car flush 0x5CB3FD; draws at 0x5CF7C3 / 0x5CF866)");
 }
+
+}  // namespace
+
+void SetMaskCar(uint8_t* car) { g_maskCar = car; }
+bool MaskReady() { return g_maskInstalled; }
+
+namespace {
 
 void Realize(Car& c) {
   Spawn& sp = *c.spawn;

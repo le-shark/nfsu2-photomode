@@ -36,6 +36,14 @@ void SetStates(IDirect3DDevice9* dev, Kind kind) {
   dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
   dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
   dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+  // The stencil states a draw may change (watermark.cpp DrawRect's stencil test), recorded so Apply() puts them back.
+  dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+  dev->SetRenderState(D3DRS_STENCILREF, 0);
+  dev->SetRenderState(D3DRS_STENCILMASK, 0xFFFFFFFF);
+  dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFFFFFFFF);
+  dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+  dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+  dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
   dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
   dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x7);
   dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);

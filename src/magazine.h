@@ -41,8 +41,17 @@
 // Names: the career's own titles, MAGAZINE_SETUP_<code>_TITLE (language strings; English kept for a missing string).
 // Models: the game shows no names; the row uses the texture's own (CAE_CRYSTAL_01 -> "Crystal", IT_ANNA_HEIDI_01 ->
 // "Anna & Heidi").
-// Not used: the backgrounds. The game draws its covers in the front end, the car alone over UI_MagazineBack; our photo is
-// the whole scene with nothing that tells car from world, so there is nowhere for a background to show.
+// - Scale and placement are the same for every layer [checked 2026-11-08]: all 124 textures of the pack have the same
+//   record apart from the format (512 x 512, log2 9 / 9, one mip level, the same offset / scale / scroll fields; the
+//   8-bit ones hold a full 512 x 512 index block), MagazineExtra / Chick / Mast in UI_MagazineReward are all 512 x 512
+//   units at (84, 35) with UV (0,0)-(1,1) and an INIT script without tracks, and FEngSetTextureHash 0x495400 ->
+//   0x50C990 only stores the hash at obj+0x24 and marks it changed (0x50C9A1..0x50C9A4): no size from the texture. So
+//   the Stuff models are as large as the game draws them.
+// - Background (user 2026-11-08): the game draws its covers in the front end, the car alone over UI_MagazineBack. Our
+//   photo is the whole scene, so the player's car is cut out of it with a second, car-only render into the stencil
+//   (composite.h SetMaskCar) and the background drawn where the stencil is clear (photomode.cpp DrawBackdrop). The
+//   backgrounds are DXT1, DXT3 or 8-bit; within the window they are opaque but for the last column of the 334-wide ones,
+//   which takes its left neighbour (OpaqueFromLeft).
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -86,6 +95,7 @@ struct Cover {
   int variant = 0;   // 0-based among the record's covers
   uint32_t mast = 0, extra = 0;
   std::vector<uint32_t> models;
+  std::vector<uint32_t> backgrounds;
 };
 
 inline uint32_t U32(const uint8_t* p) {
@@ -116,9 +126,10 @@ inline std::vector<Cover> ParseCovers(const uint8_t* d, size_t size) {
     const uint8_t* p = d + o;
     const std::string label = std::string("MAGAZINE_SETUP_") + Titles()[r].code;
     if (U32(p + 0x04) != StringHash(label.c_str())) continue;
-    const uint32_t nMast = U32(p + 0x10), nModel = U32(p + 0x14), nExtra = U32(p + 0x18);
-    if (nMast > 2 || nModel > 5 || nExtra > 3) continue;
-    const std::vector<uint32_t> masts = Distinct(p + 0x30, nMast), models = Distinct(p + 0x38, nModel);
+    const uint32_t nBack = U32(p + 0x0C), nMast = U32(p + 0x10), nModel = U32(p + 0x14), nExtra = U32(p + 0x18);
+    if (nBack > 3 || nMast > 2 || nModel > 5 || nExtra > 3) continue;
+    const std::vector<uint32_t> masts = Distinct(p + 0x30, nMast), models = Distinct(p + 0x38, nModel),
+                                backs = Distinct(p + 0x24, nBack);
     std::vector<uint32_t> extras = Distinct(p + 0x4C, nExtra);
     if (extras.empty()) extras.push_back(0);
     int variant = 0;
@@ -130,6 +141,7 @@ inline std::vector<Cover> ParseCovers(const uint8_t* d, size_t size) {
         c.mast = m;
         c.extra = x;
         c.models = models;
+        c.backgrounds = backs;
         out.push_back(c);
       }
   }
@@ -205,6 +217,57 @@ inline bool EntryInfo(const std::vector<uint8_t>& dec, TexInfo* t) {
   const char* n = reinterpret_cast<const char*>(rec + 0x0C);
   t->name.assign(n, strnlen(n, 24));
   return true;
+}
+
+// DXT1 -> RGBA (straight alpha); w and h multiples of 4, blocks w*h/2 bytes. Colour 0 <= colour 1 is the three-colour
+// mode with a transparent black fourth entry.
+inline void DecodeDxt1(const uint8_t* blocks, int w, int h, uint8_t* rgba) {
+  for (int by = 0; by < h / 4; ++by)
+    for (int bx = 0; bx < w / 4; ++bx) {
+      const uint8_t* b = blocks + (static_cast<size_t>(by) * (w / 4) + bx) * 8;
+      uint16_t c0, c1;
+      std::memcpy(&c0, b, 2);
+      std::memcpy(&c1, b + 2, 2);
+      uint8_t pal[4][4];
+      auto expand = [](uint16_t c, uint8_t* o) {
+        o[0] = static_cast<uint8_t>(((c >> 11) & 31) * 255 / 31);
+        o[1] = static_cast<uint8_t>(((c >> 5) & 63) * 255 / 63);
+        o[2] = static_cast<uint8_t>((c & 31) * 255 / 31);
+        o[3] = 255;
+      };
+      expand(c0, pal[0]);
+      expand(c1, pal[1]);
+      for (int k = 0; k < 3; ++k) {
+        if (c0 > c1) {
+          pal[2][k] = static_cast<uint8_t>((2 * pal[0][k] + pal[1][k]) / 3);
+          pal[3][k] = static_cast<uint8_t>((pal[0][k] + 2 * pal[1][k]) / 3);
+        } else {
+          pal[2][k] = static_cast<uint8_t>((pal[0][k] + pal[1][k]) / 2);
+          pal[3][k] = 0;
+        }
+      }
+      pal[2][3] = 255;
+      pal[3][3] = c0 > c1 ? 255 : 0;
+      uint32_t idx;
+      std::memcpy(&idx, b + 4, 4);
+      for (int i = 0; i < 16; ++i) {
+        uint8_t* o = rgba + ((static_cast<size_t>(by) * 4 + i / 4) * w + bx * 4 + i % 4) * 4;
+        std::memcpy(o, pal[(idx >> (2 * i)) & 3], 4);
+      }
+    }
+}
+
+// A background's cover window made opaque: a texel under half alpha takes the nearest opaque one to its left in its row
+// (the 334-wide backgrounds' last column), then every alpha is 255. img: kCoverW x kCoverH RGBA.
+inline void OpaqueFromLeft(std::vector<uint8_t>* img) {
+  for (int y = 0; y < kCoverH; ++y) {
+    uint8_t* row = img->data() + static_cast<size_t>(y) * kCoverW * 4;
+    for (int x = 0; x < kCoverW; ++x) {
+      uint8_t* p = row + x * 4;
+      if (p[3] < 128 && x > 0) std::memcpy(p, p - 4, 3);
+      p[3] = 255;
+    }
+  }
 }
 
 // 8-bit palettised (format 0x08) -> RGBA: w*h indices, then 256 entries of B, G, R, A.
