@@ -84,10 +84,13 @@ void TurnReal(Car* c, float deltaDeg);
 // Status for the toast: "loading", "ready", "failed: ..."
 std::string StateText(const Car& c);
 
-// Raises the race car memory pools (only upward), as the career mod does: read at the next race load.
-void RaiseCarMemory();
-// The car pass hook (spawned cars are drawn there); false when its entry bytes are not the game's.
+// The car pass hook (spawned cars are drawn there); false when its entry bytes are not the game's. Creates hooks only
+// (enabled with the others); the game's bytes are left alone until InstallPatches.
 bool InstallDraw();
+// The byte patches of the placing ghost and the Magazine Background mask (after the car flush 0x5CB3FD, the draws at
+// 0x5CF7C3 / 0x5CF866). Called last, once photo mode is sure to run: a photo mode that disables itself leaves the game
+// untouched (regression review 2026-11-10).
+void InstallPatches();
 // The exposure time the draw uses this frame, and whether photo mode is open in a race.
 void SetDrawState(bool active, float t);
 

@@ -248,21 +248,32 @@ KeepFn oKeep;
 UnloadFn oUnload;
 PackWalkFn oPackWalk;
 
+// Only free-roam loads hold the packs: Composition is free roam only (photomode.cpp RowsFor, race type != 0 hides it),
+// and other races keep the game's own memory (regression review 2026-11-10: every race held them). The race type
+// TheRaceParameters+0x10 [0x89E7B0] is the loaded session's at these calls: every load path writes it before the load
+// (crib free roam 0x540586, in-game switch 0x58192A / 0x581934, quick race inside StartRace 0x53FC20, career race
+// 0x532332), and the load reads it itself to pick InGameFreeRoam.bun (0x57F38B) before the pack walk 0x57F5E2 and the
+// keep / unload calls 0x57F733..0x57F822 (investigation agent 2026-11-10, [checked] there).
+constexpr uintptr_t kRaceType = 0x89E7B0;
+bool g_holdThisLoad = false;
+
 void __cdecl KeepDetour(const char* name) {
   const auto ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
   if (name && (ret == kKeepRet1 || ret == kKeepRet2)) {
     if (g_chooseWanted) {
       g_chooseWanted = false;
-      ChooseWanted();
+      g_holdThisLoad = Var<int>(kRaceType) == 0;
+      if (g_holdThisLoad) ChooseWanted();
+      else U2LOG("composite: race type %d: not free roam, part packs left to the game", Var<int>(kRaceType));
     }
-    if (Wanted(name)) return;  // stays whole: none of its chunks moves to the kept table
+    if (g_holdThisLoad && Wanted(name)) return;  // stays whole: none of its chunks moves to the kept table
   }
   oKeep(name);
 }
 
 void __cdecl UnloadDetour(const char* name, int a, int b) {
   const auto ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
-  if (name && (ret == kUnloadRet1 || ret == kUnloadRet2) && Wanted(name)) {
+  if (name && (ret == kUnloadRet1 || ret == kUnloadRet2) && g_holdThisLoad && Wanted(name)) {
     g_held.emplace_back(name);
     U2LOG("composite: keeping %s loaded through the race (pack %u of %zu)", name,
           static_cast<unsigned>(g_held.size()), g_wanted.size());
@@ -1104,7 +1115,7 @@ bool PatchCall6(uintptr_t at, const char* expect, const void* to) {
   return true;
 }
 
-void InstallGhost() {
+void InstallGhostPatches() {
   if (!hook::EntryIs(kAfterCarFlush, "\x83\x3D\xA4\x54\x86\x00\x06", 7) ||
       !hook::EntryIs(kDipSite, "\xFF\x90\x48\x01\x00\x00", 6) || !hook::EntryIs(kDpupSite, "\xFF\x92\x4C\x01\x00\x00", 6)) {
     U2LOG("composite: Render3D or the flush's draw calls are not the game's (another mod?); the car being placed is solid");
@@ -1121,6 +1132,8 @@ void InstallGhost() {
 }
 
 }  // namespace
+
+void InstallPatches() { InstallGhostPatches(); }  // optional: without it the car being placed is solid
 
 void SetMask(bool on) { g_maskOn = on; }
 void FreeMaskStates() {
@@ -1442,20 +1455,6 @@ std::string StateText(const Car& c) {
   }
 }
 
-void RaiseCarMemory() {
-  // Car memory pool sizes in KB (menus / races / L4RG), read at the next load: the career mod's RaiseCarMemory
-  // (scripts/career/dllmain.cpp), the tables Unlimiter ExpandMemoryPools writes (UnlimiterStuff.h:679-692). Upward only.
-  const uintptr_t kTables[2] = {0x7FA9C8, 0x7FA9D4};
-  const int kSizes[3] = {22000, 18000, 32000};
-  for (uintptr_t t : kTables)
-    for (int i = 0; i < 3; ++i) {
-      const uintptr_t a = t + 4 * i;
-      if (*reinterpret_cast<int*>(a) < kSizes[i]) mem::Write<int>(a, kSizes[i]);
-    }
-  U2LOG("composite: car memory pools (KB): menus %d, races %d / %d", Var<int>(0x7FA9D8), Var<int>(0x7FA9D4),
-        Var<int>(0x7FA9DC));
-}
-
 bool InstallDraw() {
   InstallPackHold();
   // Entry bytes from u2re: push ebp; mov ebp, esp; and esp, -16; sub esp, 0x314.
@@ -1471,7 +1470,6 @@ bool InstallDraw() {
   if (hook::EntryIs(kFlares, "\x55\x8B\xEC\x83\xE4\xF0\x83\xEC\x34", 9))
     hook::Create(kFlares, &FlaresDetour, &oFlares, "flares (composite)");
   else U2LOG("composite: flares 0x61AE90 entry bytes differ (another mod?); no flares on spawned cars");
-  InstallGhost();  // optional: without it the car being placed is solid
   return true;
 }
 

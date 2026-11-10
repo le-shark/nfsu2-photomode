@@ -424,13 +424,9 @@ CarPose PoseOf(uint8_t* car, const Vec3& fallback) {
   CarPose c{fallback, {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
   if (car && !InGarage() && composite::PoseAt(car, g->compositeT, &c)) return c;  // staged: where it is drawn
   // Only a car of the World is read as a Car below (a spawned composite car is a menu car, and one that was just
-  // replaced is freed: [game] 2026-11-06 crash reading its Car+0x554 after M).
-  if (car && !InGarage()) {
-    uint8_t* cars[kMaxCars];
-    bool inWorld = false;
-    for (int i = 0, n = ActiveCars(cars, kMaxCars); i < n; ++i) inWorld |= cars[i] == car;
-    if (!inWorld) return c;
-  }
+  // replaced is freed: [game] 2026-11-06 crash reading its Car+0x554 after M). Any World car, in play or not: a racer
+  // that finishes or parks during a long exposure is still read where it is, as in 1.0.0 (regression review 2026-11-10).
+  if (car && !InGarage() && !IsWorldCar(car)) return c;
   if (car) {
     Vec3 axes[3];
     SubjectAxes(car, axes);
@@ -2557,28 +2553,35 @@ void ResolvePhoto(IDirect3DDevice9* dev, Accum& acc) {
   IDirect3DSurface9* screen = nullptr;
   if (!target || acc.Count() == 0 || FAILED(dev->GetRenderTarget(0, &screen))) return;
   const int tiles = g->capture.Params().sample.tiles;
+  bool viaReshade = false;
   if (tiles == 1 && reshadelink::Ready(dev)) {
     // 1x with ReShade (reshadelink.h): the mean goes to the back buffer, ReShade's effects run on it as at Present, and
     // the result is copied to the photo's target for the overlays. Same size, so a plain copy (a resolve with FSAA).
     // The back buffer keeps the result, so the screen shows it this frame too (reshadeOnScreen: no second Show).
     acc.Show(dev);
-    if (!reshadelink::ApplyToBackBuffer(dev) || FAILED(dev->StretchRect(screen, nullptr, target, nullptr, D3DTEXF_NONE)))
-      U2LOG("reshade: the photo could not go through ReShade; taken without its effects");
-    else
+    viaReshade = reshadelink::ApplyToBackBuffer(dev) &&
+                 SUCCEEDED(dev->StretchRect(screen, nullptr, target, nullptr, D3DTEXF_NONE));
+    if (viaReshade) {
       g->reshadeOnScreen = true;
-    dev->SetRenderTarget(0, target);
-    if (!g->reshadeLogged) {
-      U2LOG("reshade: photos go through ReShade's effects");
-      g->reshadeLogged = true;
+      dev->SetRenderTarget(0, target);
+      if (!g->reshadeLogged) {
+        U2LOG("reshade: photos go through ReShade's effects");
+        g->reshadeLogged = true;
+      }
+    } else {
+      // Nothing reached the target: the plain photo below (regression review 2026-11-10: it was left blank).
+      U2LOG("reshade: the photo could not go through ReShade; taken without its effects");
     }
-  } else {
+  }
+  if (!viaReshade) {
     // 2x and tiled photos stay without ReShade (2026-11-10, user shots NFSU2_20261110_184521 / _191203):
     // - each screen-sized piece through ReShade on its own got the whole view's depth: MXAO / ADOF four times over;
     // - the whole 2x image through ReShade at its own size came out plain grey: ReShade shares an effect's named
     //   textures between its sizes ("permutations"; runtime.cpp 2035..2058, ReShade.log "another effect permutation
     //   already created a texture with the same name but different dimensions" for V__MXAO_*Tex, V__CommonTex0/1), so
     //   the 2x passes ran on the screen-sized intermediate textures.
-    if ((g->frame.region == 0 || (g->frame.region < 0 && g->capture.Tile() == 0)) && reshadelink::Wanted())
+    if (tiles != 1 && (g->frame.region == 0 || (g->frame.region < 0 && g->capture.Tile() == 0)) &&
+        reshadelink::Wanted())
       U2LOG("reshade: %s photo taken without ReShade's effects (it applies them at screen size only)",
             g->frame.region >= 0 ? "2x" : "tiled");
     dev->SetRenderTarget(0, target);
@@ -2839,8 +2842,8 @@ bool Install() {
     U2LOG("player event thunk 0x605C50: entry bytes differ (another mod?); not hooked");
   else if (!hook::Create(kPlayerEventThunk, &PlayerEventDetour, &oPlayerEvent, "PlayerEvent"))
     U2LOG("player-event hook failed: pad buttons may also act on the car");
-  // Composite mode (feasibility): spawned cars are drawn in the car pass; room for them in the car memory.
-  composite::RaiseCarMemory();
+  // Composition: spawned cars are drawn in the car pass (hooks only; the byte patches come last, InstallPatches). The
+  // car memory is grown only when a car is spawned (composite.cpp "more car memory"); the pool sizes stay the game's.
   composite::InstallDraw();
   crowd::Install();  // crowd spike: the people's shadows
   realcar::Install();  // Composition's cars as real game cars (without it they stay draw-only)
@@ -2878,6 +2881,7 @@ bool Install() {
     U2LOG("world freeze unavailable; photo mode disabled");
     return false;
   }
+  composite::InstallPatches();  // last: every step that can disable photo mode is behind us
   d3d::AddResetListener(&OnDeviceReset);
   return true;
 }
