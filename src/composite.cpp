@@ -372,8 +372,12 @@ State s;
 
 constexpr float kKmh = 1 / 3.6f;
 constexpr int kMaxSpawned = 7;  // user 2026-11-07; the loader's record pool is the hard limit (AddSpawned)
-constexpr int kFirstSkin = 7, kLastSkin = 20;  // CARS\TEXTURES.BIN holds DUMMY_SKIN1..20 (research cars, [checked data]);
-                                               // 1 is the player, 2..6 the race's AI
+// Paint slots DUMMY_SKIN<n>: vanilla CARS\TEXTURES.BIN has 1..6 (1 the player, 2..6 the race's AI); Unlimiter v4's data
+// file (Experiments) has 1..20 (investigation agent 2026-11-10, counted in both files). A slot whose texture is missing
+// draws the body with a texture that does not exist: the painted panels vanish ([game] 2026-11-10, Claude's test run
+// in the .net copy: only glass, lights, wheels and the underbody of a spawned car). So a slot is taken only when its
+// texture is there (SkinExists), 7..20 first, then 2..6 when no race AI holds them (SkinInLoader).
+constexpr int kSkinOrder[] = {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 2, 3, 4, 5, 6};
 
 bool GroundZ(float x, float y, float zRef, float* z) {
   constexpr float kAbove = 4, kLen = 14;
@@ -537,8 +541,10 @@ void Forget() {
   s.selected = -1;
 }
 
+bool SkinExists(int k);
 int FreeSkin() {
-  for (int k = kFirstSkin; k <= kLastSkin; ++k) {
+  for (int k : kSkinOrder) {
+    if (!SkinExists(k)) continue;
     bool used = false;
     for (const Car& c : s.cars) used |= c.spawn && c.spawn->skin == k;
     if (!used) return k;
@@ -561,6 +567,11 @@ uint32_t SkinHash(int k) {
   return StringHash(b);
 }
 
+// GetTextureInfo 0x4901D0 cdecl(hash, returnDefault, includeUnloaded) (verified-in-binary.md; Unlimiter
+// InGameFunctions.h:234): null when no loaded pack has the texture (no default asked for).
+auto GetTextureInfo = Fn<void*(__cdecl*)(uint32_t, int, int)>(0x4901D0);
+bool SkinExists(int k) { return GetTextureInfo(SkinHash(k), 0, 0) != nullptr; }
+
 bool SkinInLoader(int k) {
   const uint32_t h = SkinHash(k);
   auto head = static_cast<uint8_t*>(kLoader) + 0x58;
@@ -572,7 +583,8 @@ bool SkinInLoader(int k) {
 
 int PickSkin(const Spawn& self) {
   for (int pass = 0; pass < 2; ++pass) {
-    for (int k = kFirstSkin; k <= kLastSkin; ++k) {
+    for (int k : kSkinOrder) {
+      if (!SkinExists(k)) continue;
       bool used = false;
       for (const Car& c : s.cars) used |= c.spawn && c.spawn != &self && c.spawn->skin == k;
       if (!used && !SkinInLoader(k)) return k;
@@ -632,7 +644,10 @@ void StartLoad(Car& c) {
   if (!skin) {
     sp.state = SpawnState::Failed;
     sp.why = "no free paint slot";
-    U2LOG("composite: %s skipped: no free paint slot", c.name.c_str());
+    int have = 0;
+    for (int k : kSkinOrder) have += SkinExists(k);
+    U2LOG("composite: %s skipped: no free paint slot (%d DUMMY_SKIN slots in the game's data besides the player's)",
+          c.name.c_str(), have);
     return;
   }
   if (skin != sp.skin)
