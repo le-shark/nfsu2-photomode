@@ -71,6 +71,8 @@ bool PoseAt(const uint8_t* car, float t, CarPose* out);
 // world runs.
 void MakeReal(Car* c);
 bool IsReal(const Car* c);
+// The game Cars of Composition's real cars (alive ones), at most `max`.
+int RealCars(uint8_t** out, int max);
 // c->at / c->headingDeg from where the real car is now (it may have driven or been knocked away).
 void SyncPose(Car* c);
 // Keep Cars, photo mode closing: every real car shown and at rest where it is, with no speed to hold (user 2026-11-08:

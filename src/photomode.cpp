@@ -376,8 +376,14 @@ bool UpdateAnchor() {
 // User 2026-11-01: a racer's own name in a race, as the standings show it (DriverInfo Car+0x14, +0x90C char[16];
 // 0x4C93B8..0x4C93F0); in free roam (race type [0x89E7B0] == 0, verified-in-binary.md) a number.
 constexpr uintptr_t kRaceType = 0x89E7B0;
+std::string CarLabel(const composite::Car* c);  // Composition's name for its car (below)
 std::string RacerName(const RacerCar& c) {
-  if (c.racer < 0) return "Extra car " + std::to_string(-c.racer);
+  // Composition's cars by their own name, "My Eclipse" (user 2026-11-10), as on the Composition screen.
+  if (c.racer < 0) {
+    const composite::Car* cc = composite::Get(-c.racer - 1);
+    if (cc && cc->kind == composite::Kind::Spawned && !cc->name.empty()) return CarLabel(cc);
+    return "Extra car " + std::to_string(-c.racer);
+  }
   if (Var<int>(kRaceType) != 0)
     if (auto driver = *reinterpret_cast<uint8_t**>(c.car + 0x14)) {
       const char* name = reinterpret_cast<const char*>(driver + 0x90C);
@@ -1394,8 +1400,8 @@ constexpr const char* kFooterPlacing = "Enter - Place Car    Q/E - Rotate    Esc
 constexpr const char* kFooterBack = "Esc - Back";
 constexpr const char* kFooterSpeed = "Enter - Your Speed    Esc - Back";
 
-constexpr const char* kFooterAddGuy = "Enter - Add Guy    Esc - Back";
-constexpr const char* kFooterPlacingGuy = "Enter - Place Guy    Q/E - Rotate    Esc - Cancel";
+constexpr const char* kFooterAddGuy = "Enter - Add Person    Esc - Back";
+constexpr const char* kFooterPlacingGuy = "Enter - Place Person    Q/E - Rotate    Esc - Cancel";
 
 const char* FooterText() {
   switch (g->menuScreen) {
@@ -1921,8 +1927,8 @@ std::string RowLabel(int row) {
                                         "Drive", "Composition", "Take Picture"};
   static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",      "Move",
                                                  "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars",
-                                                 "Add Guy", "Select Guy", "Type",       "Move",       "Heading",
-                                                 "Remove Guy", "Magazine", "DVD", "Cover Model", "Background"};
+                                                 "Add Person", "Select Person", "Type",       "Move",       "Heading",
+                                                 "Remove Person", "Magazine", "DVD", "Cover Model", "Background"};
   if (row >= RowAddCar && row < RowEnd) return comp[row - RowAddCar];
   return row >= 0 && row < RowCount ? names[row] : "";
 }
@@ -2594,6 +2600,40 @@ void ResolvePhoto(IDirect3DDevice9* dev, Accum& acc) {
   g->capture.ReadResolved(dev);
 }
 
+// Magazine Background (user 2026-11-10: "if Background is enabled in Magazine then disable car headlights, both my and
+// spawned cars"): for the length of Render3D, the headlight byte Car+0x93D is 0 on the player's car and Composition's
+// real cars, and put back after. Everything that draws a car's headlights reads that byte at draw time: the flares
+// RenderFlaresOnCar (0x615604), the texture headlight pool (0x6155FE..0x615616) and the car's "Car Lights" spot, whose
+// colour 0x60F550 sets to 0 when it is 0 (0x60F59F), updated in the car pass (0x6317DF / 0x631979) (verified-in-binary.md
+// "The Car Lights pack per car"). The byte itself is rewritten by the car's update (0x5F6258 / 0x5F62A1), outside
+// Render3D. Composition's stand-ins copy the player's byte in the same pass (composite.cpp UpdateLightOwner), so they
+// follow.
+class HeadlightsOffScope {
+ public:
+  explicit HeadlightsOffScope(bool on) {
+    if (!on) return;
+    uint8_t* cars[kMaxCars + 1];
+    int n = composite::RealCars(cars, kMaxCars);
+    if (uint8_t* player = PlayerCar()) cars[n++] = player;
+    for (int i = 0; i < n; ++i) {
+      car_[n_] = cars[i];
+      was_[n_++] = cars[i][kHeadlightsByte];
+      cars[i][kHeadlightsByte] = 0;
+    }
+  }
+  ~HeadlightsOffScope() {
+    for (int i = n_ - 1; i >= 0; --i) car_[i][kHeadlightsByte] = was_[i];
+  }
+  HeadlightsOffScope(const HeadlightsOffScope&) = delete;
+  HeadlightsOffScope& operator=(const HeadlightsOffScope&) = delete;
+
+ private:
+  static constexpr size_t kHeadlightsByte = 0x93D;
+  uint8_t* car_[kMaxCars + 1] = {};
+  uint8_t was_[kMaxCars + 1] = {};
+  int n_ = 0;
+};
+
 // Pre-FE point: the backbuffer holds the 3D scene + game post FX; the 2D pass 0x5CBF40(0) with the
 // mirror, letterbox and FE comes next (0x5D2B5A..0x5D2B60). Skipped by the game on frames without 3D.
 void __cdecl Render3DDetour() {
@@ -2638,6 +2678,7 @@ void __cdecl Render3DDetour() {
   struct MaskOff {
     ~MaskOff() { composite::SetMask(false); }
   } maskOff;
+  HeadlightsOffScope lightsOff(backdrop);
   if ((super || noMsaa) && (g->frame.sample || g->frame.warm)) {
     g->super.Begin(dev);
     oRender3D();

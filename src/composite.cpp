@@ -1418,6 +1418,13 @@ void MakeReal(Car* c) {
 
 bool IsReal(const Car* c) { return c && HasReal(*c); }
 
+int RealCars(uint8_t** out, int max) {
+  int n = 0;
+  for (const Car& c : s.cars)
+    if (n < max && HasReal(c)) out[n++] = c.spawn->real;
+  return n;
+}
+
 void SyncPose(Car* c) {
   if (c) SyncFromReal(*c);
 }
