@@ -2557,13 +2557,14 @@ void DrawOverlays(IDirect3DDevice9* dev, bool resolve = false) {
 struct ReshadeBig {
   IDirect3DTexture9* tex = nullptr;
   IDirect3DSurface9* surf = nullptr;
+  bool active = false;  // this 2x photo goes through ReShade (decided at its first resolve, kept while it compiles)
   bool done = false, ok = false;
   int waited = 0;  // resolve frames spent waiting for ReShade's permutation of this size
   void Free() {
     if (surf) surf->Release();
     if (tex) tex->Release();
     surf = nullptr, tex = nullptr;
-    done = ok = false;
+    active = done = ok = false;
     waited = 0;
   }
 };
@@ -2575,6 +2576,7 @@ void FreeReshadeBig() { g_rsBig.Free(); }
 // False: try this resolve again next frame (ReShade not ready yet).
 bool ResolveQuarterWithReshade(IDirect3DDevice9* dev, Accum& acc, IDirect3DSurface9* screen, IDirect3DSurface9* target) {
   ReshadeBig& b = g_rsBig;
+  b.active = true;
   D3DSURFACE_DESC bb;
   if (!b.done && !b.tex && d3d::BackBufferDesc(dev, &bb)) {
     const D3DFORMAT fmt = bb.Format == D3DFMT_A8R8G8B8 ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8;
@@ -2607,7 +2609,7 @@ bool ResolveQuarterWithReshade(IDirect3DDevice9* dev, Accum& acc, IDirect3DSurfa
     acc.ShowRegion(dev, QuarterUv(q));
   }
   dev->SetRenderTarget(0, target);
-  if (q == 3) b.Free();  // the last quarter: the next photo starts anew
+  if (q == 3) b.Free();  // the last quarter: the next photo starts anew (Free clears active too)
   return true;
 }
 
@@ -2616,7 +2618,7 @@ void ResolvePhoto(IDirect3DDevice9* dev, Accum& acc) {
   IDirect3DSurface9* screen = nullptr;
   if (!target || acc.Count() == 0 || FAILED(dev->GetRenderTarget(0, &screen))) return;
   const int tiles = g->capture.Params().sample.tiles;
-  if (g->frame.region >= 0 && reshadelink::Wanted()) {  // 2x: the whole image through ReShade once
+  if (g->frame.region >= 0 && (g_rsBig.active || reshadelink::Wanted())) {  // 2x: the whole image through ReShade once
     if (!ResolveQuarterWithReshade(dev, acc, screen, target)) {
       screen->Release();
       return;  // not read back: Capture repeats the resolve next frame

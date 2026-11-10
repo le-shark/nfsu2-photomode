@@ -29,6 +29,8 @@ bool Ready(IDirect3DDevice9* dev);
 // screen's depth): ReShade's effects on our own render target `rt` (not multisampled, the back buffer's format), sized
 // unlike the back buffer. ReShade then uses an effect permutation for that size, compiled on first use: a call before
 // that renders nothing (runtime.cpp render_effects: _reload_required_effects), hence NotYet, to be tried next frame.
+// [game] 2026-11-10: the first build re-checked Wanted() on the retry, which is false while ReShade compiles (it lists no
+// techniques while loading), so the 2x photo was taken without effects; the choice is now made once per photo.
 // Its depth is the game's 1x depth of the same view, sampled by UV, so it lines up with the 2x picture.
 enum class Result { Done, NotYet, Off };
 Result ApplyToTarget(void* rt);

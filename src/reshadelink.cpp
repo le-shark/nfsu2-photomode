@@ -82,7 +82,9 @@ bool Wanted() {
 }
 
 Result ApplyToTarget(void* rt) {
-  if (!Wanted()) return Result::Off;
+  // Not Wanted(): while ReShade compiles the new size it reports no techniques at all (runtime_api.cpp
+  // enumerate_techniques returns at is_loading()), and render_effects renders nothing (NotYet) until it is done.
+  if (!g_registered || !g_runtime || !g_runtime->get_effects_state()) return Result::Off;
   const reshade::api::resource_view rtv{reinterpret_cast<uintptr_t>(rt)};
   g_rendered = 0;
   g_runtime->render_effects(g_runtime->get_command_queue()->get_immediate_command_list(), rtv, rtv);
