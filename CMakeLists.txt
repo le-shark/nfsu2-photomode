@@ -43,9 +43,11 @@ u2_add_script(photomode NFSU2PhotoMode
   src/crowd.cpp
   src/realcar.cpp
   src/wsfgamma.cpp
+  src/reshadelink.cpp
   src/photomode.rc
   ${SHADER_HEADERS})
-target_include_directories(photomode PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+# ReShade 6.8.0 add-on API headers (BSD-3-Clause OR MIT, third_party/reshade/LICENSE.md): reshadelink.cpp
+target_include_directories(photomode PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 # The resource script embeds the built-in watermark PNGs: rebuild it when they change.
 set_source_files_properties(src/photomode.rc PROPERTIES OBJECT_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/nfsplanet_watermark.png;${CMAKE_CURRENT_SOURCE_DIR}/src/nfs.png")

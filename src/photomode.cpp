@@ -33,6 +33,7 @@
 #include "watermark.h"
 #include "watermark_res.h"
 #include "magazine_load.h"
+#include "reshadelink.h"
 #include "settings.h"
 #include "u2sdk/optmenu.h"
 #include "u2sdk/crash.h"
@@ -272,6 +273,7 @@ struct PhotoMode {
   // A capture other than supersampled 2x with in-game FSAA: sample frames render into `super` at screen size,
   // without MSAA (StartCapture).
   bool noMsaa = false;
+  bool reshadeLogged = false;  // ResolvePhoto said once that ReShade is in use
   bool resetBeforeSample = false;  // a fresh 1x capture: empty the mean at its first sample (Render3DDetour)
   int savedStreaks = -1, savedFog = -1, savedRain = -1;  // -1 = not changed
   bool rezeroNativeFx = false;  // a device reset put the player's DOF/MB flags back; zero them again
@@ -2505,6 +2507,8 @@ void DrawBackdrop(IDirect3DDevice9* dev, bool super) {
 void DrawOverlays(IDirect3DDevice9* dev, bool resolve = false) {
   D3DSURFACE_DESC d;
   if (g->state == State::Off || !d3d::BackBufferDesc(dev, &d)) return;
+  // ReShade's effects on the scene, under everything drawn from here on (reshadelink.h); a no-op without ReShade.
+  if (!resolve) reshadelink::ApplyToBackBuffer(dev);
   const int sw = static_cast<int>(d.Width), sh = static_cast<int>(d.Height);
   int w = sw, h = sh, ox = 0, oy = 0;
   const int tiles = g->capture.Params().sample.tiles;
@@ -2546,9 +2550,24 @@ void ResolvePhoto(IDirect3DDevice9* dev, Accum& acc) {
   IDirect3DSurface9* target = g->capture.ResolveTarget();
   IDirect3DSurface9* screen = nullptr;
   if (!target || acc.Count() == 0 || FAILED(dev->GetRenderTarget(0, &screen))) return;
-  dev->SetRenderTarget(0, target);
-  if (g->frame.region >= 0) acc.ShowRegion(dev, QuarterUv(g->frame.region));
-  else acc.Show(dev);  // the same size: 1:1
+  if (reshadelink::Ready(dev)) {
+    // With ReShade (reshadelink.h): the mean goes to the back buffer, ReShade's effects run on it as at Present, and
+    // the result is copied to the photo's target for the overlays. Same size, so a plain copy (a resolve with FSAA).
+    // This frame's screen then shows the mean without effects (ReShade renders once a frame).
+    if (g->frame.region >= 0) acc.ShowRegion(dev, QuarterUv(g->frame.region));
+    else acc.Show(dev);
+    if (!reshadelink::ApplyToBackBuffer(dev) || FAILED(dev->StretchRect(screen, nullptr, target, nullptr, D3DTEXF_NONE)))
+      U2LOG("reshade: the photo piece could not go through ReShade; taken without its effects");
+    dev->SetRenderTarget(0, target);
+    if (!g->reshadeLogged) {
+      U2LOG("reshade: photo pieces go through ReShade's effects");
+      g->reshadeLogged = true;
+    }
+  } else {
+    dev->SetRenderTarget(0, target);
+    if (g->frame.region >= 0) acc.ShowRegion(dev, QuarterUv(g->frame.region));
+    else acc.Show(dev);  // the same size: 1:1
+  }
   DrawOverlays(dev, true);
   dev->SetRenderTarget(0, screen);  // the 2D pass sets its own viewport next (0x5CBF40)
   screen->Release();

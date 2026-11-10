@@ -31,7 +31,9 @@ $notices = Join-Path $env:TEMP 'nfsu2_photomode_notices.txt'
   '== MinHook (https://github.com/TsudaKageyu/minhook), BSD 2-Clause License ==', '',
   (Get-Content -Raw "$u2\third_party\minhook\LICENSE.txt"), '',
   '== stb_image_write (https://github.com/nothings/stb), public domain (or MIT, at your choice) ==', '',
-  'Copyright (c) 2017 Sean Barrett. Used under the public domain dedication (www.unlicense.org).'
+  'Copyright (c) 2017 Sean Barrett. Used under the public domain dedication (www.unlicense.org).', '',
+  '== ReShade add-on API headers (https://github.com/crosire/reshade), BSD 3-Clause License ==', '',
+  (Get-Content -Raw "$repo\third_party\reshade\LICENSE.md")
 ) -join "`r`n" | Set-Content -Encoding utf8 $notices
 
 $asi = "$bin\NFSU2PhotoMode.asi"
