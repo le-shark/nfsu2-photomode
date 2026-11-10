@@ -24,7 +24,8 @@ struct Image {
   std::vector<uint8_t> rgba;  // straight (not premultiplied) alpha, rows top to bottom
 };
 
-enum class Corner { BottomRight, BottomLeft, TopLeft, TopRight, Count };
+// The row cycles around the frame (user 2026-11-10: bottom middle / top middle added).
+enum class Corner { BottomRight, BottomCenter, BottomLeft, TopLeft, TopCenter, TopRight, Count };
 const char* CornerName(Corner c);
 
 struct Mark {
@@ -42,8 +43,10 @@ inline Rect Place(const Mark& m, const Rect& area, int imageH, Corner c) {
   const float k = static_cast<float>(imageH) / 1080.0f;
   const float w = m.image->w * m.scale * k, h = m.image->h * m.scale * k, g = m.margin * k;
   const bool right = c == Corner::BottomRight || c == Corner::TopRight;
-  const bool bottom = c == Corner::BottomRight || c == Corner::BottomLeft;
-  return {right ? area.x + area.w - g - w : area.x + g, bottom ? area.y + area.h - g - h : area.y + g, w, h};
+  const bool centre = c == Corner::BottomCenter || c == Corner::TopCenter;
+  const bool bottom = c == Corner::BottomRight || c == Corner::BottomCenter || c == Corner::BottomLeft;
+  const float x = centre ? area.x + (area.w - w) * 0.5f : right ? area.x + area.w - g - w : area.x + g;
+  return {x, bottom ? area.y + area.h - g - h : area.y + g, w, h};
 }
 
 // User 2026-10-21: every image in the "watermarks" folder next to the ASI (any case; no folder, no extra watermarks),

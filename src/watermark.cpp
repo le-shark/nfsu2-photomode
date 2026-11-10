@@ -64,7 +64,7 @@ bool Load(MakeDecoder make, Image* out) {
 }  // namespace
 
 const char* CornerName(Corner c) {
-  static const char* n[] = {"Bottom Right", "Bottom Left", "Top Left", "Top Right"};
+  static const char* n[] = {"Bottom Right", "Bottom Middle", "Bottom Left", "Top Left", "Top Middle", "Top Right"};
   return n[static_cast<int>(c)];
 }
 

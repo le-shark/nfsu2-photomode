@@ -607,6 +607,12 @@ TEST(WatermarkPlacement) {
   CHECK_NEAR(r.h, 328, 1e-3);
   CHECK_NEAR(r.x, 1312 + 48, 1e-3);
   CHECK_NEAR(r.y, 2160 - 48 - 328, 1e-3);
+  r = watermark::Place(m, area, 1080, watermark::Corner::BottomCenter);  // centred across, margin from the bottom
+  CHECK_NEAR(r.x, 656 + (608 - 444) / 2.0, 1e-3);
+  CHECK_NEAR(r.y, 1080 - 24 - 164, 1e-3);
+  r = watermark::Place(m, area, 1080, watermark::Corner::TopCenter);
+  CHECK_NEAR(r.x, 656 + (608 - 444) / 2.0, 1e-3);
+  CHECK_NEAR(r.y, 24, 1e-3);
 }
 
 // Composite mode (feasibility, 2026-11-06): a staged car's arc, its plane on the ground.
