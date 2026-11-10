@@ -1429,7 +1429,7 @@ std::vector<int> RowsForScreen() {
     case MenuScreen::Composition: return {RowAddCar, RowSelectCar, RowAddGuy, RowSelectGuy, RowKeepCars};
     case MenuScreen::Move: return {RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading, RowCarRemove};
     case MenuScreen::Guy: return {RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove};
-    case MenuScreen::Magazine: return {RowMagazine, RowDvd, RowCoverModel, RowBackground};
+    case MenuScreen::Magazine: return {RowMagazine, RowCoverModel, RowBackground};
     default: return RowsFor(g->scene);
   }
 }
@@ -1830,16 +1830,12 @@ void Adjust(int row, int dir) {
       }
       break;
     case RowMagazine:
-    case RowDvd:
-      // User 2026-11-10: DVDs on their own row, as the game lists them apart ("DVD covers", "View DVD"; magazine.h
-      // Title::dvd). One cover at a time: a row steps through its own kind and Off; choosing one leaves the other Off.
+      // Magazines and DVDs on this one row (user 2026-11-10: "they should not be separate rows"; RowDvd is unused).
       // The next cover that decodes (Off always can); one that does not stays in the list but is stepped over.
       if (g->magazines.Load()) {
-        const bool dvd = row == RowDvd;
-        const int from = g->magazine && g->magazines.IsDvd(g->magazine) == dvd ? g->magazine : 0;
+        const int from = g->magazine;
         for (int n = g->magazines.Count() + 1, i = Wrap(from + dir, n); ; i = Wrap(i + dir, n)) {
-          if (i != 0 && g->magazines.IsDvd(i) != dvd) continue;
-          if (i == 0 && !from) break;  // this kind has nothing that decodes: nothing changes
+          if (i == from) break;  // nothing else decodes: nothing changes
           if (i == 0 || g->magazines.Image(i, g->coverModel <= g->magazines.ModelCount(i) ? g->coverModel : 0)) {
             if (g->coverBg) RestartPreview();  // another background (or none) in the samples (DrawBackdrop)
             g->magazine = i;
@@ -1847,7 +1843,7 @@ void Adjust(int row, int dir) {
             if (g->coverBg > g->magazines.BackgroundCount(i)) g->coverBg = 0;
             g->bgOverlay.Free();
             g->magOverlay.Free();  // its texture is keyed by the image's address, which a new cover may reuse
-            LogMagazineDiag(dvd ? "DVD" : "Magazine");
+            LogMagazineDiag("Magazine");
             break;
           }
         }
@@ -1966,8 +1962,7 @@ std::string RowValue(int row) {
       break;
     case RowWatermark: return g->watermark < static_cast<int>(g->wm.size()) ? g->wm[g->watermark].name : "None";
     case RowWatermarkPos: return watermark::CornerName(g->wmCorner);
-    case RowMagazine: return g->magazines.IsDvd(g->magazine) ? "Off" : g->magazines.Name(g->magazine);
-    case RowDvd: return g->magazines.IsDvd(g->magazine) ? g->magazines.Name(g->magazine) : "Off";
+    case RowMagazine: return g->magazines.Name(g->magazine);
     case RowMagazineMenu: return g->magazines.Name(g->magazine);
     case RowCoverModel: return g->magazines.ModelName(g->magazine, g->coverModel);
     case RowBackground:
