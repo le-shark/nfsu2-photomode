@@ -25,4 +25,14 @@ bool ApplyToBackBuffer(IDirect3DDevice9* dev);
 // True if ReShade would apply effects now (runtime, effects on, the current render target is its back buffer).
 bool Ready(IDirect3DDevice9* dev);
 
+// A whole 2x photo (user 2026-11-10: AO and DOF were rendered four times, once per quarter, each with the whole
+// screen's depth): ReShade's effects on our own render target `rt` (not multisampled, the back buffer's format), sized
+// unlike the back buffer. ReShade then uses an effect permutation for that size, compiled on first use: a call before
+// that renders nothing (runtime.cpp render_effects: _reload_required_effects), hence NotYet, to be tried next frame.
+// Its depth is the game's 1x depth of the same view, sampled by UV, so it lines up with the 2x picture.
+enum class Result { Done, NotYet, Off };
+Result ApplyToTarget(void* rt);
+// ReShade is there with its effects on and at least one technique enabled.
+bool Wanted();
+
 }  // namespace photomode::reshadelink

@@ -1188,7 +1188,10 @@ void FreeSupersample() {
 
 // The focus probe and the overlays' GPU objects: on exit and before a device reset. A Take Picture still waiting for
 // the probe stays pending after a reset (the probe runs again, then the capture starts) but not after exit.
+struct ReshadeBig;
+void FreeReshadeBig();
 void FreeProbeAndOverlays() {
+  FreeReshadeBig();
   g->probe.Free();
   g->probed = g->probeOk = false;
   g->probeStage = 0;
@@ -1337,6 +1340,7 @@ void StartCapture() {
   if (p.sample.tiles > 1) SetCaptureEffects(!p.supersample);
   if (p.shutterSec > 0) realcar::Kick();  // the world steps through the exposure: Composition's cars drive in it
   if (p.supersample) g->bigAccum.Reset();
+  FreeReshadeBig();  // a 2x photo goes through ReShade anew
   // A 1x photo without shutter is exactly what the preview accumulates: continue from its samples
   // (instant when it has converged). Anything else starts from an empty mean. Not with in-game FSAA (noMsaa): the
   // preview's samples are MSAA frames with the light top row / left column (user 2026-10-21: fresh samples instead).
@@ -2546,24 +2550,94 @@ void DrawOverlays(IDirect3DDevice9* dev, bool resolve = false) {
 // WidescreenFix's gamma and the readback (Capture::ReadResolved). Before 2026-11-02 it was read from the screen at
 // EndScene (FE hidden, frame not presented); with in-game FSAA WidescreenFix clears the screen's edge pixels there, which
 // needed repair frames and left seams in 2x photos (tester, 2026-11-01).
+// ReShade on a whole 2x photo (reshadelink::ApplyToTarget): the 2x mean, 1:1 into our own 2W x 2H target, goes through
+// ReShade once, at the first quarter's resolve; every quarter is then copied from it. Before (2026-11-10, user shot
+// NFSU2_20261110_184521): each quarter went through ReShade on its own with the whole screen's depth, so MXAO / ADOF
+// were drawn four times (ghost cars in each quarter).
+struct ReshadeBig {
+  IDirect3DTexture9* tex = nullptr;
+  IDirect3DSurface9* surf = nullptr;
+  bool done = false, ok = false;
+  int waited = 0;  // resolve frames spent waiting for ReShade's permutation of this size
+  void Free() {
+    if (surf) surf->Release();
+    if (tex) tex->Release();
+    surf = nullptr, tex = nullptr;
+    done = ok = false;
+    waited = 0;
+  }
+};
+ReshadeBig g_rsBig;
+constexpr int kReshadeWaitFrames = 600;  // about 10 s: ReShade compiles the effects for the new size meanwhile
+
+void FreeReshadeBig() { g_rsBig.Free(); }
+
+// False: try this resolve again next frame (ReShade not ready yet).
+bool ResolveQuarterWithReshade(IDirect3DDevice9* dev, Accum& acc, IDirect3DSurface9* screen, IDirect3DSurface9* target) {
+  ReshadeBig& b = g_rsBig;
+  D3DSURFACE_DESC bb;
+  if (!b.done && !b.tex && d3d::BackBufferDesc(dev, &bb)) {
+    const D3DFORMAT fmt = bb.Format == D3DFMT_A8R8G8B8 ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8;
+    if (FAILED(dev->CreateTexture(bb.Width * 2, bb.Height * 2, 1, D3DUSAGE_RENDERTARGET, fmt, D3DPOOL_DEFAULT, &b.tex,
+                                  nullptr)) ||
+        FAILED(b.tex->GetSurfaceLevel(0, &b.surf))) {
+      U2LOG("reshade: no %ux%u target for the 2x photo; taken without its effects", bb.Width * 2, bb.Height * 2);
+      b.Free();
+      b.done = true;
+    }
+  }
+  if (!b.done) {
+    dev->SetRenderTarget(0, b.surf);
+    acc.Show(dev);  // the same size: 1:1
+    const reshadelink::Result r = reshadelink::ApplyToTarget(b.surf);
+    dev->SetRenderTarget(0, screen);
+    if (r == reshadelink::Result::NotYet && ++b.waited < kReshadeWaitFrames) return false;
+    b.done = true;
+    b.ok = r == reshadelink::Result::Done;
+    U2LOG("reshade: 2x photo %s (after %d frames)", b.ok ? "went through ReShade's effects" : "taken without ReShade's effects",
+          b.waited);
+  }
+  const int q = g->frame.region;
+  D3DSURFACE_DESC td;
+  target->GetDesc(&td);
+  const RECT src{static_cast<LONG>((q % 2) * td.Width), static_cast<LONG>((q / 2) * td.Height),
+                 static_cast<LONG>((q % 2 + 1) * td.Width), static_cast<LONG>((q / 2 + 1) * td.Height)};
+  if (!b.ok || FAILED(dev->StretchRect(b.surf, &src, target, nullptr, D3DTEXF_NONE))) {
+    dev->SetRenderTarget(0, target);
+    acc.ShowRegion(dev, QuarterUv(q));
+  }
+  dev->SetRenderTarget(0, target);
+  if (q == 3) b.Free();  // the last quarter: the next photo starts anew
+  return true;
+}
+
 void ResolvePhoto(IDirect3DDevice9* dev, Accum& acc) {
   IDirect3DSurface9* target = g->capture.ResolveTarget();
   IDirect3DSurface9* screen = nullptr;
   if (!target || acc.Count() == 0 || FAILED(dev->GetRenderTarget(0, &screen))) return;
-  if (reshadelink::Ready(dev)) {
-    // With ReShade (reshadelink.h): the mean goes to the back buffer, ReShade's effects run on it as at Present, and
+  const int tiles = g->capture.Params().sample.tiles;
+  if (g->frame.region >= 0 && reshadelink::Wanted()) {  // 2x: the whole image through ReShade once
+    if (!ResolveQuarterWithReshade(dev, acc, screen, target)) {
+      screen->Release();
+      return;  // not read back: Capture repeats the resolve next frame
+    }
+  } else if (tiles == 1 && reshadelink::Ready(dev)) {
+    // 1x with ReShade (reshadelink.h): the mean goes to the back buffer, ReShade's effects run on it as at Present, and
     // the result is copied to the photo's target for the overlays. Same size, so a plain copy (a resolve with FSAA).
     // This frame's screen then shows the mean without effects (ReShade renders once a frame).
-    if (g->frame.region >= 0) acc.ShowRegion(dev, QuarterUv(g->frame.region));
-    else acc.Show(dev);
+    acc.Show(dev);
     if (!reshadelink::ApplyToBackBuffer(dev) || FAILED(dev->StretchRect(screen, nullptr, target, nullptr, D3DTEXF_NONE)))
-      U2LOG("reshade: the photo piece could not go through ReShade; taken without its effects");
+      U2LOG("reshade: the photo could not go through ReShade; taken without its effects");
     dev->SetRenderTarget(0, target);
     if (!g->reshadeLogged) {
-      U2LOG("reshade: photo pieces go through ReShade's effects");
+      U2LOG("reshade: photos go through ReShade's effects");
       g->reshadeLogged = true;
     }
   } else {
+    // Tiles (3x, 4x, or 2x without the 2x target): each tile is its own zoomed render, but ReShade's depth is the
+    // whole view's, so depth effects would land in the wrong places; tiled photos stay without ReShade.
+    if (tiles > 1 && g->frame.region < 0 && g->capture.Tile() == 0 && reshadelink::Wanted())
+      U2LOG("reshade: tiled photo (%dx%d tiles) taken without ReShade's effects", tiles, tiles);
     dev->SetRenderTarget(0, target);
     if (g->frame.region >= 0) acc.ShowRegion(dev, QuarterUv(g->frame.region));
     else acc.Show(dev);  // the same size: 1:1

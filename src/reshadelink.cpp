@@ -12,11 +12,17 @@ namespace {
 bool g_registered = false;
 reshade::api::effect_runtime* g_runtime = nullptr;  // the D3D9 swap chain's runtime (one in this game)
 bool g_loggedMismatch = false;
+int g_rendered = 0;  // techniques ReShade rendered (reshade_render_technique), counted around our calls
 
 void OnInitRuntime(reshade::api::effect_runtime* rt) {
   if (rt->get_device()->get_api() != reshade::api::device_api::d3d9) return;
   g_runtime = rt;
   U2LOG("reshade: effect runtime %p ready", static_cast<void*>(rt));
+}
+
+void OnRenderTechnique(reshade::api::effect_runtime*, reshade::api::effect_technique, reshade::api::command_list*,
+                       reshade::api::resource_view, reshade::api::resource_view) {
+  ++g_rendered;
 }
 
 void OnDestroyRuntime(reshade::api::effect_runtime* rt) {
@@ -56,6 +62,7 @@ void Init(void* module) {
   }
   reshade::register_event<reshade::addon_event::init_effect_runtime>(&OnInitRuntime);
   reshade::register_event<reshade::addon_event::destroy_effect_runtime>(&OnDestroyRuntime);
+  reshade::register_event<reshade::addon_event::reshade_render_technique>(&OnRenderTechnique);
   g_registered = true;
   U2LOG("reshade: registered as an add-on (API %d)", RESHADE_API_VERSION);
 }
@@ -63,6 +70,23 @@ void Init(void* module) {
 bool Ready(IDirect3DDevice9* dev) {
   reshade::api::resource_view rtv{};
   return g_registered && OnBackBuffer(dev, &rtv);
+}
+
+bool Wanted() {
+  if (!g_registered || !g_runtime || !g_runtime->get_effects_state()) return false;
+  bool any = false;
+  g_runtime->enumerate_techniques(nullptr, [&any](reshade::api::effect_runtime* rt, reshade::api::effect_technique t) {
+    any = any || rt->get_technique_state(t);
+  });
+  return any;
+}
+
+Result ApplyToTarget(void* rt) {
+  if (!Wanted()) return Result::Off;
+  const reshade::api::resource_view rtv{reinterpret_cast<uintptr_t>(rt)};
+  g_rendered = 0;
+  g_runtime->render_effects(g_runtime->get_command_queue()->get_immediate_command_list(), rtv, rtv);
+  return g_rendered > 0 ? Result::Done : Result::NotYet;
 }
 
 bool ApplyToBackBuffer(IDirect3DDevice9* dev) {
