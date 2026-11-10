@@ -64,6 +64,19 @@ constexpr int kCoverW = 335, kCoverH = 430;  // texels of a 512 x 512 cover text
 constexpr int kTexSize = 512;
 constexpr size_t kRecordsAt = 0x1110, kRecordSize = 0x68;
 constexpr int kRecords = 16;
+// MAGAZINES_SHOWCASE.BIN (exe string 0x78F9A8, loaded at 0x499ED8): the in-world shoot's covers [checked 2026-11-10,
+// static decode]: chunk 0x30231 with 14 records of 0x38 bytes from file offset 0xC90 (count 14 at +0x10). Record: +0x04
+// key = bStringHash("MAGAZINE_SETUP_<code>"), +0x0C masthead count (2), +0x14 camera count (3), +0x1C masthead hashes
+// [2], +0x28 camera ids [3], +0x34 a hash. No extras, models or backgrounds.
+constexpr size_t kShootRecordsAt = 0xC90, kShootRecordSize = 0x38;
+constexpr int kShootRecords = 14;
+// Which pack a cover's textures are in: the two "MAGAZINES" packs are not two detail levels but two sets. The pack
+// table 0x7FA294 holds [0] FRONTEND\MAGAZINES_STREAMING_HIGH.BIN and [1] ..._LOW.BIN; the front-end cover screen
+// opens [0] (0x510940 thiscall(0x863780; 0, 0) at 0x565873), the in-world shoot [1] (thiscall(0x8364F4; 1, 1) at
+// 0x499E6C) [checked]. LOW holds the 28 shoot mastheads (AM .. USZ), HIGH the front-end covers' 124 textures. Both
+// hold a texture of hash FDAF89C9 (BB_MASTHEAD_01) with different pictures: "Bayview's Best" in LOW, "Blacktop Bandits"
+// in HIGH; so a cover looks its textures up in its own pack only.
+enum Pack { kPackFrontEnd = 0, kPackShoot = 1 };
 
 inline uint32_t StringHash(const char* s) {  // bStringHash 0x43DB50
   uint32_t h = 0xFFFFFFFFu;
@@ -71,27 +84,51 @@ inline uint32_t StringHash(const char* s) {  // bStringHash 0x43DB50
   return h;
 }
 
-// The career's cover codes in the file's order (MAGAZINE_SETUP_<code>; each key found at kRecordsAt + i * kRecordSize),
-// and their English titles (the language file's MAGAZINE_SETUP_<code>_TITLE, docs unused-strings.txt).
+// The career's cover codes in each file's order (MAGAZINE_SETUP_<code>; each key found at its record), their English
+// titles (the language file's MAGAZINE_SETUP_<code>_TITLE, docs unused-strings.txt) and whether the career calls the
+// cover a DVD. The career's cover events (GLOBALB.BUN, 30 records of 0x40 from file offset 0x75F988: name "DVD_n" or
+// "SHOW_n_PICTURE", key at +0x28) carry a type byte at +0x24: 1 shoot magazine, 2 shoot DVD, 3 front-end magazine,
+// 4 front-end DVD; the game counts 1 / 3 as magazines and 2 / 4 as DVDs (0x510BB2..0x510BC8) and names them "Magazine
+// %d" (0x79ACB4) or "DVD %d" (0x79ACC0) by it (0x510BD2..0x510C15) [checked]. Types 3 / 4 are exactly the 16 records
+// of MAGAZINES_FRONTEND.BIN, 1 / 2 exactly the 14 of MAGAZINES_SHOWCASE.BIN. The DVD bodies agree ("^^DVD cover
+// awarded for building a N Star Car!"). A DVD has the same shape: the same 512 x 512 textures, the same 335 x 430
+// window (the shoot's UI_ShowCase_Preview mask is shared by all its covers; every DVD masthead stays within 335 wide,
+// as the magazines' do).
 struct Title {
   const char* code;
   const char* english;
+  bool dvd;
 };
 inline const Title* Titles() {
   static const Title t[kRecords] = {
-      {"CAE", "Car Audio and Electronics"}, {"EGT", "Elaborare"},          {"IT", "Import Tuner"},
-      {"SP", "Spoiler"},                    {"SSC", "Sports Compact Car"}, {"STF", "Stuff Magazine"},
-      {"SS", "Super Street"},               {"GTF", "GTI Magazine"},       {"GTFIN", "GTI Magazine"},
-      {"ST", "Street Tuner"},               {"SWT", "Swiss Tuner Magazine"}, {"BB_1", "Blacktop Bandits"},
-      {"FOTF", "Four on the Floor"},        {"MTTM", "Modified to the Max"}, {"SAS", "Slammed & Stretched"},
-      {"RSU", "Racing Street Unleashed"}};
+      {"CAE", "Car Audio and Electronics", false}, {"EGT", "Elaborare", false},
+      {"IT", "Import Tuner", false},               {"SP", "Spoiler", false},
+      {"SSC", "Sports Compact Car", false},        {"STF", "Stuff Magazine", false},
+      {"SS", "Super Street", false},               {"GTF", "GTI Magazine", false},
+      {"GTFIN", "GTI Magazine", false},            {"ST", "Street Tuner", false},
+      {"SWT", "Swiss Tuner Magazine", false},      {"BB_1", "Blacktop Bandits", true},
+      {"FOTF", "Four on the Floor", true},         {"MTTM", "Modified to the Max", true},
+      {"SAS", "Slammed & Stretched", true},        {"RSU", "Racing Street Unleashed", true}};
+  return t;
+}
+inline const Title* ShootTitles() {
+  static const Title t[kShootRecords] = {
+      {"AM", "AutoMaxx Magazine", false},     {"AMT", "Auto Motor", false},
+      {"CAF", "Chrom & Flammen", false},      {"H4", "Hot 4's", false},
+      {"MT", "Maxi Tuning", false},           {"PM", "Power Magazine", false},
+      {"SC", "Street Car Magazine", false},   {"SCNORWAY", "Street Car Magazine", false},
+      {"TUR", "Turbo", false},                {"BB", "Bayview's Best", true},
+      {"BW", "Burning Wheels", true},         {"SD3", "Speed Demons 3", true},
+      {"SFTS", "Straight From the Streets IV", true}, {"USZ", "Underground Speed Zone", true}};
   return t;
 }
 
 // One cover of the Magazine row: a masthead and maybe an extra (texture hashes in the streaming pack), and the record's
 // models for the Cover Model row.
 struct Cover {
-  int record = 0;    // index into Titles()
+  const Title* title = nullptr;
+  int pack = kPackFrontEnd;  // where its textures are (Pack)
+  int record = 0;    // index into its table (Titles() or ShootTitles())
   int variant = 0;   // 0-based among the record's covers
   uint32_t mast = 0, extra = 0;
   std::vector<uint32_t> models;
@@ -136,6 +173,7 @@ inline std::vector<Cover> ParseCovers(const uint8_t* d, size_t size) {
     for (uint32_t m : masts)
       for (uint32_t x : extras) {
         Cover c;
+        c.title = &Titles()[r];
         c.record = r;
         c.variant = variant++;
         c.mast = m;
@@ -144,6 +182,32 @@ inline std::vector<Cover> ParseCovers(const uint8_t* d, size_t size) {
         c.backgrounds = backs;
         out.push_back(c);
       }
+  }
+  return out;
+}
+
+// The covers of MAGAZINES_SHOWCASE.BIN, in file order: each distinct masthead of a record (no extras, models,
+// backgrounds); textures in the shoot pack. A record whose key is not its code's is left out.
+inline std::vector<Cover> ParseShootCovers(const uint8_t* d, size_t size) {
+  std::vector<Cover> out;
+  for (int r = 0; r < kShootRecords; ++r) {
+    const size_t o = kShootRecordsAt + r * kShootRecordSize;
+    if (o + kShootRecordSize > size) break;
+    const uint8_t* p = d + o;
+    const std::string label = std::string("MAGAZINE_SETUP_") + ShootTitles()[r].code;
+    if (U32(p + 0x04) != StringHash(label.c_str())) continue;
+    const uint32_t nMast = U32(p + 0x0C);
+    if (nMast > 2) continue;
+    int variant = 0;
+    for (uint32_t m : Distinct(p + 0x1C, nMast)) {
+      Cover c;
+      c.title = &ShootTitles()[r];
+      c.pack = kPackShoot;
+      c.record = r;
+      c.variant = variant++;
+      c.mast = m;
+      out.push_back(c);
+    }
   }
   return out;
 }

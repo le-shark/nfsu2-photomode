@@ -51,34 +51,43 @@ bool Library::Load() {
   if (loaded_) return !covers_.empty();
   loaded_ = true;
   const std::wstring dir = GameDir();
-  std::vector<uint8_t> table;
-  if (!ReadFile(dir + L"FRONTEND\\MAGAZINES_FRONTEND.BIN", &table)) {
-    U2LOG("magazine: FRONTEND\\MAGAZINES_FRONTEND.BIN not readable; no magazines");
-    return false;
+  // The front-end covers (MAGAZINES_FRONTEND.BIN, textures in HIGH) and the in-world shoot's (MAGAZINES_SHOWCASE.BIN,
+  // textures in LOW): magazine.h "Pack". Either set alone is enough.
+  std::vector<uint8_t> table, shoot;
+  std::vector<Cover> all;
+  if (ReadFile(dir + L"FRONTEND\\MAGAZINES_FRONTEND.BIN", &table) &&
+      ReadFile(dir + L"FRONTEND\\MAGAZINES_STREAMING_HIGH.BIN", &pack_[kPackFrontEnd])) {
+    index_[kPackFrontEnd] = ParsePackIndex(pack_[kPackFrontEnd].data(), pack_[kPackFrontEnd].size());
+    all = ParseCovers(table.data(), table.size());
+  } else {
+    U2LOG("magazine: FRONTEND\\MAGAZINES_FRONTEND.BIN or MAGAZINES_STREAMING_HIGH.BIN not readable");
   }
-  if (!ReadFile(dir + L"FRONTEND\\MAGAZINES_STREAMING_HIGH.BIN", &pack_)) {
-    U2LOG("magazine: FRONTEND\\MAGAZINES_STREAMING_HIGH.BIN not readable; no magazines");
-    return false;
+  if (ReadFile(dir + L"FRONTEND\\MAGAZINES_SHOWCASE.BIN", &shoot) &&
+      ReadFile(dir + L"FRONTEND\\MAGAZINES_STREAMING_LOW.BIN", &pack_[kPackShoot])) {
+    index_[kPackShoot] = ParsePackIndex(pack_[kPackShoot].data(), pack_[kPackShoot].size());
+    for (const Cover& c : ParseShootCovers(shoot.data(), shoot.size())) all.push_back(c);
+  } else {
+    U2LOG("magazine: FRONTEND\\MAGAZINES_SHOWCASE.BIN or MAGAZINES_STREAMING_LOW.BIN not readable");
   }
-  index_ = ParsePackIndex(pack_.data(), pack_.size());
-  std::vector<Cover> all = ParseCovers(table.data(), table.size());
-  // Names: the record's title, numbered ("Import Tuner 1".."4"); the two GTI Magazine records count on (1..4), so every
-  // name is different. A model missing from the pack leaves the Cover Model row; a missing masthead or extra, the cover.
+  // Names: the record's title, numbered ("Import Tuner 1".."4"); records sharing a title count on (GTI Magazine 1..4,
+  // Street Car Magazine 1..4), so every name is different. A model or background missing from the pack leaves its row;
+  // a missing masthead or extra, the cover.
+  int dvds = 0;
   for (Cover& c : all) {
-    if (!Find(c.mast) || (c.extra && !Find(c.extra))) {
-      U2LOG("magazine: %s cover %d: a texture is not in the pack; left out", Titles()[c.record].code, c.variant + 1);
+    if (!Find(c.pack, c.mast) || (c.extra && !Find(c.pack, c.extra))) {
+      U2LOG("magazine: %s cover %d: a texture is not in the pack; left out", c.title->code, c.variant + 1);
       continue;
     }
     std::vector<uint32_t> models, backs;
     for (uint32_t m : c.models)
-      if (Find(m)) models.push_back(m);
+      if (Find(c.pack, m)) models.push_back(m);
     for (uint32_t b : c.backgrounds)
-      if (Find(b)) backs.push_back(b);
+      if (Find(c.pack, b)) backs.push_back(b);
     c.models = models;
     c.backgrounds = backs;
-    const std::string label = std::string("MAGAZINE_SETUP_") + Titles()[c.record].code + "_TITLE";
+    const std::string label = std::string("MAGAZINE_SETUP_") + c.title->code + "_TITLE";
     const char* s = GameString(StringHash(label.c_str()));
-    std::string title = MenuText(s ? s : Titles()[c.record].english);
+    std::string title = MenuText(s ? s : c.title->english);
     int n = 0;
     for (const Entry& e : covers_)
       if (e.title == title) ++n;
@@ -87,23 +96,25 @@ bool Library::Load() {
     e.title = title;
     e.name = title + " " + std::to_string(n + 1);
     covers_.push_back(e);
+    dvds += c.title->dvd;
   }
-  U2LOG("magazine: %zu covers from %zu masthead / extra pairs (pack: %zu textures, %zu bytes)", covers_.size(),
-        all.size(), index_.size(), pack_.size());
+  U2LOG("magazine: %zu covers (%d DVD) from %zu masthead / extra pairs (packs: %zu + %zu textures)", covers_.size(),
+        dvds, all.size(), index_[0].size(), index_[1].size());
   return !covers_.empty();
 }
 
-const PackEntry* Library::Find(uint32_t hash) const {
-  for (const PackEntry& e : index_)
+const PackEntry* Library::Find(int pack, uint32_t hash) const {
+  for (const PackEntry& e : index_[pack])
     if (e.hash == hash) return &e;
   return nullptr;
 }
 
-bool Library::DecodeTexture(uint32_t hash, std::vector<uint8_t>* rgba, std::string* name) const {
-  const PackEntry* e = Find(hash);
-  if (!e || e->offset > pack_.size() || e->size > pack_.size() - e->offset) return false;
+bool Library::DecodeTexture(int pack, uint32_t hash, std::vector<uint8_t>* rgba, std::string* name) const {
+  const PackEntry* e = Find(pack, hash);
+  const std::vector<uint8_t>& data = pack_[pack];
+  if (!e || e->offset > data.size() || e->size > data.size() - e->offset) return false;
   std::vector<uint8_t> dec;
-  if (!u2::jdlz::Decompress(pack_.data() + e->offset, e->size, &dec)) return false;
+  if (!u2::jdlz::Decompress(data.data() + e->offset, e->size, &dec)) return false;
   TexInfo t;
   const size_t n = static_cast<size_t>(kTexSize) * kTexSize;
   if (!EntryInfo(dec, &t) || t.w != kTexSize || t.h != kTexSize ||
@@ -129,8 +140,9 @@ std::shared_ptr<const watermark::Image> Library::Image(int i, int model) {
   if (image_ && imageCover_ == i && imageModel_ == model) return image_;
   std::vector<uint8_t> mast, extra, chick;
   const uint32_t m = model ? e.cover.models[model - 1] : 0;
-  if (!DecodeTexture(e.cover.mast, &mast) || (e.cover.extra && !DecodeTexture(e.cover.extra, &extra)) ||
-      (m && !DecodeTexture(m, &chick))) {
+  const int pk = e.cover.pack;
+  if (!DecodeTexture(pk, e.cover.mast, &mast) || (e.cover.extra && !DecodeTexture(pk, e.cover.extra, &extra)) ||
+      (m && !DecodeTexture(pk, m, &chick))) {
     U2LOG("magazine: \"%s\" (model %d) could not be decoded", e.name.c_str(), model);
     return nullptr;
   }
@@ -161,7 +173,7 @@ std::shared_ptr<const watermark::Image> Library::Background(int i, int k) {
   const uint32_t h = covers_[i - 1].cover.backgrounds[k - 1];
   if (back_ && backHash_ == h) return back_;
   std::vector<uint8_t> tex;
-  if (!DecodeTexture(h, &tex)) {
+  if (!DecodeTexture(covers_[i - 1].cover.pack, h, &tex)) {
     U2LOG("magazine: background %08X could not be decoded", h);
     return nullptr;
   }
@@ -192,7 +204,8 @@ std::string Library::ModelName(int i, int model) {
   // The game shows no model names: the texture's own (magazine.h ModelLabel), else the number.
   std::string tex, mast;
   std::string label;
-  if (DecodeTexture(h, nullptr, &tex) && DecodeTexture(c.mast, nullptr, &mast)) label = ModelLabel(tex, mast);
+  if (DecodeTexture(c.pack, h, nullptr, &tex) && DecodeTexture(c.pack, c.mast, nullptr, &mast))
+    label = ModelLabel(tex, mast);
   if (label.empty()) label = std::to_string(model);
   modelNames_.push_back({h, label});
   return label;

@@ -813,3 +813,26 @@ TEST(MagazineDxt1AndOpaqueBackground) {
   const uint8_t* last = &img[(static_cast<size_t>(7) * kCoverW + kCoverW - 1) * 4];
   CHECK(last[0] == 40 && last[1] == 50 && last[2] == 60 && last[3] == 255);
 }
+
+TEST(MagazineShootCoversAndDvds) {
+  using namespace magazine;
+  // MAGAZINES_SHOWCASE.BIN: record 1 (AMT, a magazine) with two mastheads, record 10 (BW, a DVD) with one masthead
+  // listed twice, record 2 with a wrong key.
+  std::vector<uint8_t> d(kShootRecordsAt + kShootRecords * kShootRecordSize, 0);
+  auto put = [&](size_t o, uint32_t v) { std::memcpy(&d[o], &v, 4); };
+  const size_t amt = kShootRecordsAt + 1 * kShootRecordSize, bw = kShootRecordsAt + 10 * kShootRecordSize;
+  put(amt + 4, StringHash("MAGAZINE_SETUP_AMT")), put(amt + 0x0C, 2), put(amt + 0x1C, 0x2A55D4A7), put(amt + 0x20, 0x2A55D4A8);
+  put(bw + 4, StringHash("MAGAZINE_SETUP_BW")), put(bw + 0x0C, 2), put(bw + 0x1C, 0x807B515E), put(bw + 0x20, 0x807B515E);
+  put(kShootRecordsAt + 2 * kShootRecordSize + 4, 0x12345678);
+  const std::vector<Cover> c = ParseShootCovers(d.data(), d.size());
+  CHECK(c.size() == 3);
+  CHECK(c[0].pack == kPackShoot && c[0].mast == 0x2A55D4A7 && !c[0].title->dvd && c[0].extra == 0);
+  CHECK(c[1].variant == 1 && c[1].mast == 0x2A55D4A8);
+  CHECK(c[2].title->dvd && std::string(c[2].title->code) == "BW" && c[2].models.empty() && c[2].backgrounds.empty());
+  // The career's DVDs (type 2 / 4 events): five in each file.
+  int fe = 0, shoot = 0;
+  for (int i = 0; i < kRecords; ++i) fe += Titles()[i].dvd;
+  for (int i = 0; i < kShootRecords; ++i) shoot += ShootTitles()[i].dvd;
+  CHECK(fe == 5 && shoot == 5);
+  CHECK(StringHash("MAGAZINE_SETUP_BW") == 0x9E101FB3u);  // the key in MAGAZINES_SHOWCASE.BIN at 0xEC4
+}
