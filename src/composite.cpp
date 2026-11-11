@@ -16,6 +16,7 @@
 #include "composite_math.h"
 #include "crowd.h"
 #include "realcar.h"
+#include "skinslots.h"
 #include "u2sdk/game.h"
 #include "u2sdk/hook.h"
 #include "u2sdk/log.h"
@@ -70,7 +71,6 @@ auto GameMalloc = Fn<void*(__cdecl*)(size_t)>(0x575620);  // ExOpts InGameFuncti
 auto GameFree = Fn<void(__cdecl*)(void*)>(0x575630);
 auto RideInfo_ctor = Fn<void(__fastcall*)(void*, void*)>(0x40C910);                   // plain ret
 auto RidePrepare = Fn<void(__fastcall*)(void*, void*, int, int, int, int)>(0x639CE0);  // (0,1,1,1) ret 0x10
-auto SetCompositeSkin = Fn<void(__fastcall*)(void*, void*, int)>(0x61C280);           // ret 4
 auto Loader_Load = Fn<int(__fastcall*)(void*, void*, void*, int, int)>(0x63BC70);     // (ride, 0, 0) ret 0xC
 auto Loader_Commit = Fn<void(__fastcall*)(void*, void*, int, int)>(0x63BCD0);         // (0, 0) ret 8
 auto Loader_IsLoaded = Fn<int(__fastcall*)(void*, void*, int)>(0x61CA10);             // (h) ret 4
@@ -372,12 +372,8 @@ State s;
 
 constexpr float kKmh = 1 / 3.6f;
 constexpr int kMaxSpawned = 7;  // user 2026-11-07; the loader's record pool is the hard limit (AddSpawned)
-// Paint slots DUMMY_SKIN<n>: vanilla CARS\TEXTURES.BIN has 1..6 (1 the player, 2..6 the race's AI); Unlimiter v4's data
-// file (Experiments) has 1..20 (investigation agent 2026-11-10, counted in both files). A slot whose texture is missing
-// draws the body with a texture that does not exist: the painted panels vanish ([game] 2026-11-10, Claude's test run
-// in the .net copy: only glass, lights, wheels and the underbody of a spawned car). So a slot is taken only when its
-// texture is there (SkinExists), 7..20 first, then 2..6 when no race AI holds them (SkinInLoader).
-constexpr int kSkinOrder[] = {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 2, 3, 4, 5, 6};
+// Paint slots: photo mode's own PHOTOMODE_SKIN1..kCount (skinslots.h). The game's DUMMY_SKIN slots are 1..6 on a
+// normal install, all held by the world's cars ([game] 2026-11-10, Claude's test run in the .net copy).
 
 bool GroundZ(float x, float y, float zRef, float* z) {
   constexpr float kAbove = 4, kLen = 14;
@@ -541,10 +537,9 @@ void Forget() {
   s.selected = -1;
 }
 
-bool SkinExists(int k);
 int FreeSkin() {
-  for (int k : kSkinOrder) {
-    if (!SkinExists(k)) continue;
+  if (!skinslots::Ensure()) return 0;
+  for (int k = 1; k <= skinslots::kCount; ++k) {
     bool used = false;
     for (const Car& c : s.cars) used |= c.spawn && c.spawn->skin == k;
     if (!used) return k;
@@ -561,16 +556,7 @@ int FreeSkin() {
 // cached record of ours shared its DUMMY_SKIN number with a live car (we gave M's next model the same number). [INF]
 // Evicting it freed the composite texture the live car was drawn with. So a load never takes a number any record in
 // the loader still has, live or cached.
-uint32_t SkinHash(int k) {
-  char b[32];
-  std::snprintf(b, sizeof b, reinterpret_cast<const char*>(0x7A8664), k);
-  return StringHash(b);
-}
-
-// GetTextureInfo 0x4901D0 cdecl(hash, returnDefault, includeUnloaded) (verified-in-binary.md; Unlimiter
-// InGameFunctions.h:234): null when no loaded pack has the texture (no default asked for).
-auto GetTextureInfo = Fn<void*(__cdecl*)(uint32_t, int, int)>(0x4901D0);
-bool SkinExists(int k) { return GetTextureInfo(SkinHash(k), 0, 0) != nullptr; }
+uint32_t SkinHash(int k) { return skinslots::SkinHash(k); }
 
 bool SkinInLoader(int k) {
   const uint32_t h = SkinHash(k);
@@ -583,8 +569,7 @@ bool SkinInLoader(int k) {
 
 int PickSkin(const Spawn& self) {
   for (int pass = 0; pass < 2; ++pass) {
-    for (int k : kSkinOrder) {
-      if (!SkinExists(k)) continue;
+    for (int k = 1; k <= skinslots::kCount; ++k) {
       bool used = false;
       for (const Car& c : s.cars) used |= c.spawn && c.spawn != &self && c.spawn->skin == k;
       if (!used && !SkinInLoader(k)) return k;
@@ -644,17 +629,15 @@ void StartLoad(Car& c) {
   if (!skin) {
     sp.state = SpawnState::Failed;
     sp.why = "no free paint slot";
-    int have = 0;
-    for (int k : kSkinOrder) have += SkinExists(k);
-    U2LOG("composite: %s skipped: no free paint slot (%d DUMMY_SKIN slots in the game's data besides the player's)",
-          c.name.c_str(), have);
+    U2LOG("composite: %s skipped: no free paint slot (photo mode's slots %s)", c.name.c_str(),
+          skinslots::Ready() ? "all in use" : "not loaded");
     return;
   }
   if (skin != sp.skin)
     U2LOG("composite: %s takes paint slot %d (%d is still held in the car loader)", c.name.c_str(), skin, sp.skin);
   sp.skin = skin;
   RidePrepare(sp.ride, nullptr, 0, 1, 1, 1);
-  SetCompositeSkin(sp.ride, nullptr, sp.skin);
+  skinslots::Apply(sp.ride, sp.skin);
   sp.handle = Loader_Load(kLoader, nullptr, sp.ride, 0, 0);
   Loader_Commit(kLoader, nullptr, 0, 0);
   sp.loadMs = GetTickCount();

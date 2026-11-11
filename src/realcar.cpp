@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+
+#include "skinslots.h"
 #include <vector>
 
 #include "u2sdk/game.h"
@@ -64,8 +66,6 @@ void* const kLoader = reinterpret_cast<void*>(0x8A3288);
 // 2026-11-01).
 auto BuildWheel = Fn<void(__fastcall*)(void*, void*, int)>(0x5921B0);
 constexpr size_t kSteerAngle = 0x40E;
-// A composite paint slot on a ride, as composite.cpp (SetCompositeSkin 0x61C280, ret 4).
-auto SetCompositeSkin = Fn<void(__fastcall*)(void*, void*, int)>(0x61C280);
 
 constexpr size_t kDriverInfoSize = 0x940, kCarSize = 0x9E0;
 // Car fields: +0x00 / +0x04 World render list links, +0x08 word mirror-table index, +0x14 DriverInfo, +0x28 movement
@@ -308,7 +308,7 @@ uint8_t* Create(const void* ride, int skin, const Vec3& origin, float headingDeg
     // A retired car takes the new ride (SetRide builds its new render info; then the old model can go), comes back on
     // and is teleported here, parked.
     SetRide(old.car, nullptr, ride);
-    if (skin) SetCompositeSkin(old.driver + 0x10, nullptr, skin);
+    if (skin) skinslots::Apply(old.driver + 0x10, skin);
     if (old.heldHandle) Loader_Unload(kLoader, nullptr, old.heldHandle);
     old.heldHandle = 0;
     old.retired = false;
@@ -341,7 +341,7 @@ uint8_t* Create(const void* ride, int skin, const Vec3& origin, float headingDeg
   // Type 2 (a racer's car kind: racer physics, no traffic call in the dtor, 0x5F45FD), never added to the driver list
   // (AddDriver 0x601600). The copied ride keeps the paint slot the loader loaded it with.
   DriverInfo_ctor(r.driver, nullptr, 0x60 + slot, 2, ride, "", -1, 0);
-  if (skin) SetCompositeSkin(r.driver + 0x10, nullptr, skin);
+  if (skin) skinslots::Apply(r.driver + 0x10, skin);
   const float pos[3] = {origin.x, origin.y, origin.z + 0.3f};  // the ground snap settles it; PlaceExact below
   // No sound object of its own (the research's fallback for the racer audio slot; every user of Car+0x968 tests it).
   const int audio = Var<int>(kAudioOn);

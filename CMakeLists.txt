@@ -42,6 +42,7 @@ u2_add_script(photomode NFSU2PhotoMode
   src/composite.cpp
   src/crowd.cpp
   src/realcar.cpp
+  src/skinslots.cpp
   src/wsfgamma.cpp
   src/reshadelink.cpp
   src/photomode.rc
