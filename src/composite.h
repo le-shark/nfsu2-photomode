@@ -53,6 +53,7 @@ void Select(int i);
 Car* Add(const Vec3& at, float headingDeg);
 // A new car of the player's (the model list's entry `model`, wrapped) standing at `at`; loads in the next frames.
 Car* AddSpawned(const Vec3& at, float headingDeg, int model);
+const std::string& AddError();  // why the last AddSpawned returned null, for the toast
 // The selected spawned car takes the next / previous model of the list (reloads).
 void CycleModel(int dir);
 int ModelCount();

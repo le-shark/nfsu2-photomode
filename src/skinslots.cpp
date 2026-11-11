@@ -28,7 +28,7 @@ auto SetCompositeSkin = Fn<void(__fastcall*)(void*, void*, int)>(0x61C280);  // 
 // TPK layout (tools/tracks/tpk.py, checked on the TRACKMAP packs; the recipe: investigation agent 2026-11-11):
 // 0xB3300000 { 0 (0x30 bytes), 0xB3310000 { 0x33310001 header, 0x33310002 {hash, 0} sorted ascending (binary search
 // 0x488BC0), 0x33310004 records 0x7C, 0x33310005 slots 0x20 }, 0 (pad to 0x80), 0xB3320000 { 0x33320001
-// {0, 0, 1, key, 0, 0}, 0x33320002 pixels from (chunk + 0x87) & ~0x7F } }. Records, slots and hashes pair by index
+// {0, 0, 1, key, 0, 0}, 0 (pad to 0x80), 0x33320002 pixels from (chunk + 0x87) & ~0x7F } }. Records, slots and hashes pair by index
 // (0x4919E0). The data container is matched to the header by the key (0x48FBC0(header + 0x60)).
 constexpr uint32_t kTpk = 0xB3300000, kInfo = 0xB3310000, kData = 0xB3320000, kHeader = 0x33310001,
                    kHashes = 0x33310002, kRecords = 0x33310004, kSlots = 0x33310005, kDataHeader = 0x33320001,
@@ -68,10 +68,12 @@ void Record(uint8_t* r, const Tex& t, const uint8_t* tmpl) {
   std::memcpy(r + 0xC, t.name.c_str(), (std::min)(t.name.size(), size_t{0x17}));
   *reinterpret_cast<uint32_t*>(r + 0x24) = t.hash;
   *reinterpret_cast<uint32_t*>(r + 0x30) = t.offset;
-  *reinterpret_cast<uint32_t*>(r + 0x34) = 0;
+  *reinterpret_cast<uint32_t*>(r + 0x34) = 0xFFFFFFFFu;  // no palette (DUMMY_SKIN1's in the loaded record)
   *reinterpret_cast<uint32_t*>(r + 0x38) = t.size;
   *reinterpret_cast<uint32_t*>(r + 0x3C) = 0;
-  *reinterpret_cast<uint32_t*>(r + 0x40) = static_cast<uint32_t>(t.w * t.h);
+  // The top level's byte size, not w * h: texture creation copies this many bytes into level 0 (0x5CE1BF [esi+0x40],
+  // shifted per mip at 0x5CE39E); DUMMY_SKIN1's loaded record holds 0x100000 here.
+  *reinterpret_cast<uint32_t*>(r + 0x40) = t.size;
   *reinterpret_cast<uint16_t*>(r + 0x44) = static_cast<uint16_t>(t.w);
   *reinterpret_cast<uint16_t*>(r + 0x46) = static_cast<uint16_t>(t.h);
   r[0x48] = static_cast<uint8_t>(t.lw);
@@ -190,6 +192,18 @@ bool Build() {
   w.begin(kDataHeader);
   for (uint32_t v : {0u, 0u, 1u, key, 0u, 0u}) w.u32(v);
   w.end();
+  // A pad chunk (id 0) after the data header, so that the pixel chunk starts on a 0x80 boundary, as in the game's files
+  // (CARS\TEXTURES.BIN, TRACKMAP*.BIN: 0x33320001 0x18, 0 0x50, 0x33320002). The loader needs it: it reads the size
+  // of the chunk that follows the data header and takes the pixel chunk to start where that chunk ends
+  // (0x494EEA..0x494F0A). [game] 2026-11-11 without the pad no texture of the pack was attached (GetTextureInfo found
+  // none of them).
+  {
+    const size_t at = w.b.size() + 8;  // the pad's payload
+    const uint32_t padLen = static_cast<uint32_t>((0x80 - at % 0x80) % 0x80);
+    w.u32(0);
+    w.u32(padLen);
+    w.zeros(padLen);
+  }
   const size_t pixChunk = w.b.size();
   const size_t pixStart = (pixChunk + 0x87) & ~size_t{0x7F};  // the buffer is 64 KB aligned: offsets = addresses
   w.begin(kPixels);

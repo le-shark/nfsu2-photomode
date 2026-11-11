@@ -1293,6 +1293,9 @@ void GrowCarPool() {
 }
 }  // namespace
 
+std::string g_addError;
+const std::string& AddError() { return g_addError; }
+
 Car* AddSpawned(const Vec3& at, float headingDeg, int model) {
   SyncWorld();
   // At most 7 spawned cars (user 2026-11-07: "player plus the 7 spawned cars"). The hard limit behind it: the car
@@ -1302,15 +1305,22 @@ Car* AddSpawned(const Vec3& at, float headingDeg, int model) {
   // paint from live cars (the player's too) and then stops the game at int3 0x43BD50 (0x63A23B).
   int spawned = 0;
   for (const Car& c : s.cars) spawned += c.kind == Kind::Spawned;
-  if (spawned >= kMaxSpawned) return nullptr;
+  if (spawned >= kMaxSpawned) {
+    g_addError = "No more cars (7 at most)";
+    return nullptr;
+  }
   GrowCarPool();
   const int skin = FreeSkin();
-  if (!skin) return nullptr;
+  if (!skin) {
+    g_addError = skinslots::Ready() ? "No free paint slot" : "Car paint not available (see the log)";
+    return nullptr;
+  }
   void* mem = _aligned_malloc(sizeof(Spawn), 16);
   uint8_t* ride = static_cast<uint8_t*>(_aligned_malloc(kRideSize, 16));
   if (!mem || !ride) {
     if (mem) _aligned_free(mem);
     if (ride) _aligned_free(ride);
+    g_addError = "Out of memory";
     return nullptr;
   }
   std::memset(ride, 0, kRideSize);

@@ -1613,7 +1613,7 @@ void StartPlacing() {
   const float heading = composite::HeadingOf({cam.fwd.y, -cam.fwd.x, 0}) * kRadToDeg;
   composite::Car* car = composite::AddSpawned(at, heading, g->spawnModel);
   if (!car) {
-    Toast("No more cars (7 at most)");
+    Toast(composite::AddError());
     return;
   }
   car->ghost = true;  // see-through until placed (composite.cpp: drawn in its own pass)
