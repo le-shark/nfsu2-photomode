@@ -4,6 +4,7 @@
 #include <d3d9.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include "overlay.h"
@@ -106,6 +107,40 @@ std::wstring ModuleDir() {
   GetModuleFileNameW(ThisModule(), buf, MAX_PATH);
   std::wstring p = buf;
   return p.substr(0, p.find_last_of(L"\\/") + 1);
+}
+
+std::vector<FolderFile> ListFolder(const wchar_t* folder) {
+  std::vector<FolderFile> files;
+  std::wstring dir;
+  WIN32_FIND_DATAW fd;
+  HANDLE find = FindFirstFileW((ModuleDir() + L"*").c_str(), &fd);
+  if (find != INVALID_HANDLE_VALUE) {
+    do {
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _wcsicmp(fd.cFileName, folder) == 0) {
+        dir = ModuleDir() + fd.cFileName + L"\\";
+        break;
+      }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+  }
+  find = dir.empty() ? INVALID_HANDLE_VALUE : FindFirstFileW((dir + L"*").c_str(), &fd);
+  if (find != INVALID_HANDLE_VALUE) {
+    do {
+      FolderFile f;
+      constexpr DWORD kSkip = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+      if ((fd.dwFileAttributes & kSkip) || !ListName(fd.cFileName, &f.name)) continue;
+      f.path = dir + fd.cFileName;
+      f.stamp = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32 | fd.ftLastWriteTime.dwLowDateTime) ^
+                (static_cast<uint64_t>(fd.nFileSizeHigh) << 32 | fd.nFileSizeLow);
+      files.push_back(std::move(f));
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+  }
+  std::sort(files.begin(), files.end(), [](const FolderFile& a, const FolderFile& b) {
+    const int c = _stricmp(a.name.c_str(), b.name.c_str());
+    return c != 0 ? c < 0 : a.path < b.path;
+  });
+  return files;
 }
 
 // ---- overlay --------------------------------------------------------------------------------------

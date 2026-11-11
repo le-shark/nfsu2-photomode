@@ -26,6 +26,7 @@ struct CaptureParams {
   float shutterSec = 0;     // 0 = no motion blur
   std::string outPath;      // full path of the .png
   int aspect = 0;           // Aspect Ratio (frame.h): the bars are drawn into the image
+  int ratioW = 0, ratioH = 0;  // the photo area's shape: Aspect Ratio's, or the cover's (frame::FitRatio; 0 : 0 whole)
   int magazine = 0;         // Magazine row (magazine_load.h): the cover drawn over the photo area, 0 none
   int coverModel = 0;       // Cover Model row: the cover's model, 0 none
   int coverBg = 0;          // Background row: the cover's background behind the cut-out car, 0 none

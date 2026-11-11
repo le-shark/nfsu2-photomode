@@ -756,39 +756,15 @@ void LoadWatermarks() {
   std::vector<WmEntry> old(g->wm.begin() + kBuiltinMarks, g->wm.end());
   g->wm.resize(kBuiltinMarks);
   std::vector<WmEntry> files;
-  // The folder found by comparing names without case, so it is found even in a case-sensitive directory.
-  std::wstring dir;
-  WIN32_FIND_DATAW fd;
-  HANDLE find = FindFirstFileW((ModuleDir() + L"*").c_str(), &fd);
-  if (find != INVALID_HANDLE_VALUE) {
-    do {
-      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _wcsicmp(fd.cFileName, L"watermarks") == 0) {
-        dir = ModuleDir() + fd.cFileName + L"\\";
-        break;
-      }
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
+  for (FolderFile& f : ListFolder(L"watermarks")) {
+    WmEntry e;
+    e.name = std::move(f.name);
+    e.path = std::move(f.path);
+    e.stamp = f.stamp;
+    for (const WmEntry& o : old)  // unchanged since the last listing: keep its image (or that it can't be read)
+      if (o.path == e.path && o.stamp == e.stamp) e.mark = o.mark, e.bad = o.bad;
+    files.push_back(std::move(e));
   }
-  find = dir.empty() ? INVALID_HANDLE_VALUE : FindFirstFileW((dir + L"*").c_str(), &fd);
-  if (find != INVALID_HANDLE_VALUE) {
-    do {
-      WmEntry e;
-      constexpr DWORD kSkip = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;  // Thumbs.db
-      if ((fd.dwFileAttributes & kSkip) || !ListName(fd.cFileName, &e.name)) continue;
-      e.path = dir + fd.cFileName;
-      e.stamp = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32 | fd.ftLastWriteTime.dwLowDateTime) ^
-                (static_cast<uint64_t>(fd.nFileSizeHigh) << 32 | fd.nFileSizeLow);
-      for (const WmEntry& o : old)  // unchanged since the last listing: keep its image (or that it can't be read)
-        if (o.path == e.path && o.stamp == e.stamp) e.mark = o.mark, e.bad = o.bad;
-      files.push_back(std::move(e));
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
-  }
-  // By name without case; the path decides between equal names ("logo.png", "logo.jpg"), so the order is stable.
-  std::sort(files.begin(), files.end(), [](const WmEntry& a, const WmEntry& b) {
-    const int c = _stricmp(a.name.c_str(), b.name.c_str());
-    return c != 0 ? c < 0 : a.path < b.path;
-  });
   for (WmEntry& e : files) g->wm.push_back(std::move(e));
   g->watermark = 0;
   for (int i = 1; i < static_cast<int>(g->wm.size()); ++i)
@@ -798,6 +774,28 @@ void LoadWatermarks() {
     }
   for (int i = kBuiltinMarks; i < static_cast<int>(g->wm.size()); ++i)  // only the chosen one stays decoded
     if (i != g->watermark) g->wm[i].mark.image.reset();
+}
+
+// The "magazines" folder listed again as photo mode opens (as the watermarks; user 2026-11-11): a chosen custom cover is
+// kept by its name, and dropped (Off) when its file is gone or no longer decodes.
+void RescanMagazines() {
+  if (!g->magazines.Loaded()) return;  // listed with the game's covers at the Magazine row's first change
+  const bool custom = g->magazines.IsCustom(g->magazine);
+  const std::string name = custom ? g->magazines.Name(g->magazine) : "";
+  g->magazines.ScanFolder();
+  if (!custom) return;
+  const int i = g->magazines.FindCustom(name);
+  if (i && g->magazines.Image(i, 0)) {
+    g->magazine = i;
+    if (g->coverBg > g->magazines.BackgroundCount(i)) g->coverBg = 0;
+  } else {
+    U2LOG("magazine: \"%s\" is no longer in the magazines folder; Magazine Off", name.c_str());
+    g->magazine = 0;
+    g->coverModel = 0;
+    g->coverBg = 0;
+  }
+  g->magOverlay.Free();  // its texture is keyed by the image's address
+  g->bgOverlay.Free();
 }
 
 // Native DOF and motion blur off while photo mode is open (useless for photos, docs/kb/photomode-internals.md).
@@ -1016,6 +1014,7 @@ void Enter(Scene scene) {
   g->rows = RowsFor(scene);
   menu::SetRowCount(static_cast<int>(g->rows.size()));
   LoadWatermarks();
+  RescanMagazines();
   g->rangeCar = nullptr;
   CameraParams* cam = PlayerCamera();
   g->saved = Saved{Var<float>(addr::GameSpeed), Var<int>(addr::g_DepthOfFieldEnable), Var<int>(addr::g_MotionBlurEnable),
@@ -1204,6 +1203,12 @@ void FreeProbeAndOverlays() {
 
 composite::Car* ChosenCar();  // Composition (below)
 bool BackgroundAllowed();     // Magazine Background (below)
+// The photo area's shape: the cover's while a magazine is chosen (the game's 335 : 430, or a custom image's own), else
+// the Aspect Ratio row's (frame.h).
+void PhotoShape(int mag, int aspect, int* rw, int* rh) {
+  if (mag) g->magazines.Shape(mag, rw, rh);
+  else frame::Ratio(aspect, rw, rh);
+}
 
 // Closed by the player (not by the game pausing or leaving gameplay) after opening from the pause menu: back there.
 void Exit(const char* why, bool byPlayer = false) {
@@ -1300,6 +1305,7 @@ void StartCapture() {
   p.shutterSec = ShutterSec();
   p.outPath = NewPicturePath();
   p.aspect = g->magazine ? frame::kMagazine : g->aspect;  // a cover: its own shape, always cropped
+  PhotoShape(g->magazine, g->aspect, &p.ratioW, &p.ratioH);
   p.crop = g->magazine || (g->aspect && g->crop);
   p.magazine = g->magazine;
   p.coverModel = g->coverModel;
@@ -2499,7 +2505,10 @@ void DrawBackdrop(IDirect3DDevice9* dev, bool super) {
     w *= tiles;
     h *= tiles;
   }
-  const frame::Rect area = frame::Fit(w, h, frame::kMagazine);
+  int rw, rh;
+  if (capturing) rw = g->capture.Params().ratioW, rh = g->capture.Params().ratioH;
+  else PhotoShape(mag, 0, &rw, &rh);
+  const frame::Rect area = frame::FitRatio(w, h, rw, rh);
   const watermark::Rect a{static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.w),
                           static_cast<float>(area.h)};
   g->bgOverlay.DrawRect(dev, img.get(), a, ox, oy, ds, composite::kCarMaskBit);
@@ -2529,8 +2538,10 @@ void DrawOverlays(IDirect3DDevice9* dev, bool resolve = false) {
   }
   const int mag = g->state == State::Capturing ? g->capture.Params().magazine : g->magazine;
   const int model = g->state == State::Capturing ? g->capture.Params().coverModel : g->coverModel;
-  const int aspect = g->state == State::Capturing ? g->capture.Params().aspect : mag ? frame::kMagazine : g->aspect;
-  const frame::Rect area = frame::Fit(w, h, aspect);
+  int rw, rh;
+  if (g->state == State::Capturing) rw = g->capture.Params().ratioW, rh = g->capture.Params().ratioH;
+  else PhotoShape(mag, g->aspect, &rw, &rh);
+  const frame::Rect area = frame::FitRatio(w, h, rw, rh);
   frame::Rect bars[4];
   grid::Line quads[4];
   const int nBars = frame::Bars(w, h, area, bars);

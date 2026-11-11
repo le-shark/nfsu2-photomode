@@ -69,6 +69,18 @@ bool LoadFileImage(const std::wstring& path, Image* out);
 // The folder of this ASI, with a trailing backslash.
 std::wstring ModuleDir();
 
+// The files of a folder next to the ASI (its name compared without case, so it is found in a case-sensitive directory
+// too; no folder, no files), hidden / system files and folders left out (Thumbs.db), each with its list name
+// (ListName) and a stamp of its write time and size (an unchanged file needs no new decode). Sorted by name without
+// case; the path decides between equal names ("logo.png", "logo.jpg"), so the order is stable. Used by the
+// "watermarks" and "magazines" folders.
+struct FolderFile {
+  std::string name;
+  std::wstring path;
+  uint64_t stamp = 0;
+};
+std::vector<FolderFile> ListFolder(const wchar_t* folder);
+
 // The on-screen copy: a texture of the current mark, drawn over the backbuffer.
 class Overlay {
  public:

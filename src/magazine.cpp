@@ -48,8 +48,9 @@ std::string MenuText(const char* s) {  // the menu font is ASCII (watermark::Lis
 }  // namespace
 
 bool Library::Load() {
-  if (loaded_) return !covers_.empty();
+  if (loaded_) return Count() > 0;
   loaded_ = true;
+  ScanFolder();
   const std::wstring dir = GameDir();
   // The front-end covers (MAGAZINES_FRONTEND.BIN, textures in HIGH) and the in-world shoot's (MAGAZINES_SHOWCASE.BIN,
   // textures in LOW): magazine.h "Pack". Either set alone is enough.
@@ -100,7 +101,77 @@ bool Library::Load() {
   }
   U2LOG("magazine: %zu covers (%d DVD) from %zu masthead / extra pairs (packs: %zu + %zu textures)", covers_.size(),
         dvds, all.size(), index_[0].size(), index_[1].size());
-  return !covers_.empty();
+  return Count() > 0;
+}
+
+void Library::ScanFolder() {
+  std::vector<Custom> old = std::move(custom_);
+  custom_.clear();
+  std::vector<watermark::FolderFile> files = watermark::ListFolder(L"magazines"), backs;
+  for (watermark::FolderFile& f : files) {
+    std::string cover;
+    if (BackgroundOf(f.name, &cover)) {
+      backs.push_back(std::move(f));
+      continue;
+    }
+    Custom c;
+    for (const Custom& o : old)  // unchanged since the last listing: keep its shape (or that it can't be read)
+      if (o.file.path == f.path && o.file.stamp == f.stamp) c.w = o.w, c.h = o.h, c.bad = o.bad;
+    c.file = std::move(f);
+    custom_.push_back(std::move(c));
+  }
+  int matched = 0;
+  for (watermark::FolderFile& b : backs) {  // in name order, so "1".."n" follow the file names
+    std::string cover;
+    BackgroundOf(b.name, &cover);
+    Custom* to = nullptr;
+    for (Custom& c : custom_)
+      if (_stricmp(c.file.name.c_str(), cover.c_str()) == 0) to = &c;
+    if (!to) {
+      U2LOG("magazine: %ls is a background of \"%s\", but no such cover is in the folder; left out", b.path.c_str(),
+            cover.c_str());
+      continue;
+    }
+    to->backgrounds.push_back(std::move(b));
+    ++matched;
+  }
+  // A changed file may now be another picture: the cached ones are decoded again.
+  if (!imagePath_.empty()) image_.reset(), imagePath_.clear();
+  if (!backPath_.empty()) back_.reset(), backPath_.clear();
+  static size_t logged = static_cast<size_t>(-1);
+  if (custom_.size() + matched != logged) {
+    logged = custom_.size() + matched;
+    U2LOG("magazine: %zu custom covers, %d backgrounds in the magazines folder", custom_.size(), matched);
+  }
+}
+
+int Library::FindCustom(const std::string& name) const {
+  for (size_t k = 0; k < custom_.size(); ++k)
+    if (custom_[k].file.name == name) return GameCount() + static_cast<int>(k) + 1;
+  return 0;
+}
+
+void Library::Shape(int i, int* rw, int* rh) const {
+  *rw = *rh = 0;
+  if (i >= 1 && i <= GameCount()) {
+    *rw = kCoverW;
+    *rh = kCoverH;
+  } else if (IsCustom(i)) {
+    *rw = custom_[i - GameCount() - 1].w;
+    *rh = custom_[i - GameCount() - 1].h;
+  }
+}
+
+std::shared_ptr<const watermark::Image> Library::DecodeFile(const watermark::FolderFile& f, bool* bad) {
+  if (*bad) return nullptr;
+  auto img = std::make_shared<watermark::Image>();
+  if (!watermark::LoadFileImage(f.path, img.get())) {
+    U2LOG("magazine: %ls not readable as an image (or larger than 4096 x 4096); left out", f.path.c_str());
+    *bad = true;
+    return nullptr;
+  }
+  U2LOG("magazine: \"%s\" from %ls %dx%d", f.name.c_str(), f.path.c_str(), img->w, img->h);
+  return img;
 }
 
 const PackEntry* Library::Find(int pack, uint32_t hash) const {
@@ -134,10 +205,22 @@ bool Library::DecodeTexture(int pack, uint32_t hash, std::vector<uint8_t>* rgba,
 }
 
 std::shared_ptr<const watermark::Image> Library::Image(int i, int model) {
+  if (IsCustom(i)) {
+    Custom& c = custom_[i - GameCount() - 1];
+    if (image_ && imagePath_ == c.file.path) return image_;
+    auto img = DecodeFile(c.file, &c.bad);
+    if (!img) return nullptr;
+    c.w = img->w;
+    c.h = img->h;
+    image_ = img;  // only the chosen cover is kept decoded
+    imagePath_ = c.file.path;
+    imageCover_ = 0;
+    return img;
+  }
   if (i < 1 || i > static_cast<int>(covers_.size())) return nullptr;
   Entry& e = covers_[i - 1];
   if (model < 0 || model > static_cast<int>(e.cover.models.size())) model = 0;
-  if (image_ && imageCover_ == i && imageModel_ == model) return image_;
+  if (image_ && imagePath_.empty() && imageCover_ == i && imageModel_ == model) return image_;
   std::vector<uint8_t> mast, extra, chick;
   const uint32_t m = model ? e.cover.models[model - 1] : 0;
   const int pk = e.cover.pack;
@@ -154,24 +237,41 @@ std::shared_ptr<const watermark::Image> Library::Image(int i, int model) {
         m);
   // Only the chosen cover is kept decoded (580 KB).
   image_ = img;
+  imagePath_.clear();
   imageCover_ = i;
   imageModel_ = model;
   return img;
 }
 
 const char* Library::Name(int i) const {
+  if (IsCustom(i)) return custom_[i - GameCount() - 1].file.name.c_str();
   return i >= 1 && i <= static_cast<int>(covers_.size()) ? covers_[i - 1].name.c_str() : "Off";
 }
 
 int Library::BackgroundCount(int i) const {
+  if (IsCustom(i)) return static_cast<int>(custom_[i - GameCount() - 1].backgrounds.size());
   return i >= 1 && i <= static_cast<int>(covers_.size()) ? static_cast<int>(covers_[i - 1].cover.backgrounds.size())
                                                          : 0;
 }
 
 std::shared_ptr<const watermark::Image> Library::Background(int i, int k) {
   if (k < 1 || k > BackgroundCount(i)) return nullptr;
+  if (IsCustom(i)) {  // drawn as the file is (stretched over the cover's area; transparent parts show the scene)
+    Custom& c = custom_[i - GameCount() - 1];
+    const watermark::FolderFile& f = c.backgrounds[k - 1];
+    if (back_ && backPath_ == f.path) return back_;
+    c.backBad.resize(c.backgrounds.size(), 0);
+    bool bad = c.backBad[k - 1] != 0;
+    auto img = DecodeFile(f, &bad);
+    c.backBad[k - 1] = bad;
+    if (!img) return nullptr;
+    back_ = img;
+    backPath_ = f.path;
+    backHash_ = 0;
+    return img;
+  }
   const uint32_t h = covers_[i - 1].cover.backgrounds[k - 1];
-  if (back_ && backHash_ == h) return back_;
+  if (back_ && backPath_.empty() && backHash_ == h) return back_;
   std::vector<uint8_t> tex;
   if (!DecodeTexture(covers_[i - 1].cover.pack, h, &tex)) {
     U2LOG("magazine: background %08X could not be decoded", h);
@@ -187,11 +287,12 @@ std::shared_ptr<const watermark::Image> Library::Background(int i, int k) {
   OpaqueFromLeft(&img->rgba);
   U2LOG("magazine: background %08X ready", h);
   back_ = img;
+  backPath_.clear();
   backHash_ = h;
   return img;
 }
 
-int Library::ModelCount(int i) const {
+int Library::ModelCount(int i) const {  // a custom cover has no separate models (0)
   return i >= 1 && i <= static_cast<int>(covers_.size()) ? static_cast<int>(covers_[i - 1].cover.models.size()) : 0;
 }
 

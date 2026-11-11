@@ -409,6 +409,27 @@ inline void ComposeCover(const uint8_t* extra, const uint8_t* model, const uint8
     }
 }
 
+// Custom covers (user 2026-11-11): the images of the "magazines" folder next to the ASI, after the game's covers, each
+// in its own shape (the image's width : height). A file named "<cover> background[ ...]" (any case) is not a cover but
+// a background of cover <cover> (the Background row, "1".."n" in name order). The cover a list name (file name without
+// extension) is a background of, or false when it is a cover itself.
+inline bool BackgroundOf(const std::string& name, std::string* cover) {
+  static const char kWord[] = " background";
+  const size_t n = sizeof kWord - 1;
+  for (size_t at = name.size() < n ? std::string::npos : name.size() - n; at != std::string::npos && at > 0; --at) {
+    bool same = true;
+    for (size_t k = 0; k < n && same; ++k) {
+      const char c = name[at + k];
+      same = (c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c) == kWord[k];
+    }
+    if (same && (at + n == name.size() || name[at + n] == ' ')) {
+      *cover = name.substr(0, at);
+      return true;
+    }
+  }
+  return false;
+}
+
 // Rows that a chosen magazine greys out (the cover sets the shape and the marks): their own values stay as they were,
 // so Off brings them back unchanged. The row ids are the caller's.
 inline bool GreyedByMagazine(int magazine, bool isAspectOrWatermarkRow) { return magazine != 0 && isAspectOrWatermarkRow; }

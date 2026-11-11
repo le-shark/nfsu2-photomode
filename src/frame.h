@@ -29,17 +29,23 @@ struct Rect {
   int x, y, w, h;
 };
 
-// The photo area of a w x h image: full for Native, else the largest centred rectangle of the ratio.
-inline Rect Fit(int w, int h, int i) {
-  int rw, rh;
-  Ratio(i, &rw, &rh);
-  if (!rw) return {0, 0, w, h};
+// The photo area of a w x h image for a ratio rw : rh (0 : 0 = the whole image): the largest centred rectangle of it.
+// Magazine covers of the "magazines" folder bring their own ratio, the image's width and height (user 2026-11-11).
+inline Rect FitRatio(int w, int h, int rw, int rh) {
+  if (rw <= 0 || rh <= 0) return {0, 0, w, h};
   long long fw = w, fh = (static_cast<long long>(w) * rh + rw / 2) / rw;
   if (fh > h) {
     fh = h;
     fw = (static_cast<long long>(h) * rw + rh / 2) / rh;
   }
   return {static_cast<int>((w - fw) / 2), static_cast<int>((h - fh) / 2), static_cast<int>(fw), static_cast<int>(fh)};
+}
+
+// The photo area of a w x h image: full for Native, else the largest centred rectangle of Aspect Ratio choice i.
+inline Rect Fit(int w, int h, int i) {
+  int rw, rh;
+  Ratio(i, &rw, &rh);
+  return FitRatio(w, h, rw, rh);
 }
 
 // The bars around area f in a w x h image (0, 2 or 4 rectangles, none empty). Returns the count.
@@ -54,13 +60,18 @@ inline int Bars(int w, int h, const Rect& f, Rect out[4]) {
 
 // Crop to Ratio: moves the photo area of a w x h RGB image (3 bytes a pixel, rows packed) to the front, rows packed
 // at the area's width, and returns the area. Rows only move forward, so memmove in place is safe.
-inline Rect CropInPlace(uint8_t* px, int w, int h, int i) {
-  const Rect a = Fit(w, h, i);
+inline Rect CropInPlaceRatio(uint8_t* px, int w, int h, int rw, int rh) {
+  const Rect a = FitRatio(w, h, rw, rh);
   if (a.w < w || a.h < h)
     for (int y = 0; y < a.h; ++y)
       std::memmove(px + static_cast<size_t>(y) * a.w * 3, px + (static_cast<size_t>(a.y + y) * w + a.x) * 3,
                    static_cast<size_t>(a.w) * 3);
   return a;
+}
+inline Rect CropInPlace(uint8_t* px, int w, int h, int i) {
+  int rw, rh;
+  Ratio(i, &rw, &rh);
+  return CropInPlaceRatio(px, w, h, rw, rh);
 }
 
 }  // namespace photomode::frame

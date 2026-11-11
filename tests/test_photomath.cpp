@@ -669,6 +669,32 @@ TEST(MagazineCoverShape) {
   CHECK(c.h == 9 && c.w == 7);  // 9 * 335 / 430 = 7.01
 }
 
+// Custom covers (user 2026-11-11): their own shape, and "<cover> background[ ...]" files as their backgrounds.
+TEST(MagazineCustomShapeAndBackgroundNames) {
+  frame::Rect f = frame::FitRatio(1920, 1080, 633, 842);  // the tester's 633 x 842 cover: pillars
+  CHECK(f.h == 1080 && f.w == 812 && f.x == 554 && f.y == 0);
+  f = frame::FitRatio(1920, 1080, 0, 0);  // not decoded yet: the whole image
+  CHECK(f.w == 1920 && f.h == 1080);
+  for (int i = 0; i <= frame::kMagazine; ++i) {  // the index forms are the ratio forms
+    int rw, rh;
+    frame::Ratio(i, &rw, &rh);
+    const frame::Rect a = frame::Fit(1366, 768, i), b = frame::FitRatio(1366, 768, rw, rh);
+    CHECK(a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h);
+  }
+  std::vector<uint8_t> px(16 * 9 * 3, 0);
+  const frame::Rect c = frame::CropInPlaceRatio(px.data(), 16, 9, 335, 430);
+  CHECK(c.h == 9 && c.w == 7);
+  std::string cover;
+  CHECK(magazine::BackgroundOf("Brick Hause background", &cover) && cover == "Brick Hause");
+  CHECK(magazine::BackgroundOf("Brick Hause Background 2", &cover) && cover == "Brick Hause");
+  CHECK(magazine::BackgroundOf("ChromeMagazineBlank-01 BACKGROUND night", &cover) && cover == "ChromeMagazineBlank-01");
+  CHECK(!magazine::BackgroundOf("Brick Hause", &cover));
+  CHECK(!magazine::BackgroundOf("background", &cover));          // no cover name
+  CHECK(!magazine::BackgroundOf(" background", &cover));
+  CHECK(!magazine::BackgroundOf("Brick Hause backgrounds", &cover));  // a word must end there
+  CHECK(!magazine::BackgroundOf("Mybackground", &cover));
+}
+
 TEST(MagazineGreysAspectAndWatermarkRows) {
   CHECK(!magazine::GreyedByMagazine(0, true));
   CHECK(magazine::GreyedByMagazine(3, true));

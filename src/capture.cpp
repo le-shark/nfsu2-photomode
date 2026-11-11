@@ -141,7 +141,7 @@ void Capture::ReadResolved(IDirect3DDevice9* dev) {
 void Capture::Finish() {
   active_ = false;
   const int fullW = width_ * p_.sample.tiles, fullH = height_ * p_.sample.tiles;
-  const int aspect = p_.aspect;
+  const int aspect = p_.aspect, rw = p_.ratioW, rh = p_.ratioH;
   const bool crop = p_.crop;
   std::string path = p_.outPath;
   const std::string note = gammaUse_ == wsfgamma::Use::Failed ? " (without WidescreenFix gamma)" : "";
@@ -150,10 +150,10 @@ void Capture::Finish() {
   ++saving_;
   Notify("Saving...");
   // The crop runs on the writer thread too (9.8 ms at 7680x4320, review 2026-10-22).
-  std::thread([this, img, fullW, fullH, aspect, crop, path, note] {
+  std::thread([this, img, fullW, fullH, aspect, rw, rh, crop, path, note] {
     int w = fullW, h = fullH;
     if (crop) {  // Crop to Ratio: keep the photo area (the same frame::Fit the bars were drawn around)
-      const frame::Rect a = frame::CropInPlace(img->data(), w, h, aspect);
+      const frame::Rect a = frame::CropInPlaceRatio(img->data(), w, h, rw, rh);
       if (a.w < w || a.h < h) {
         img->resize(static_cast<size_t>(a.w) * a.h * 3);
         U2LOG("crop to %s: %dx%d -> %dx%d", frame::Name(aspect), w, h, a.w, a.h);
