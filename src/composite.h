@@ -87,9 +87,6 @@ void TurnReal(Car* c, float deltaDeg);
 // A spawned car whose load has failed since the last call (each reported once), or -1: photo mode removes it with a
 // toast (user 2026-11-12: Add Car said "placed" for a car that never loaded).
 int TakeFailed();
-// Whether car c, where it stands now, overlaps another car's footprint (placing refuses it; user 2026-11-12: a car
-// placed over another ended up on its roof).
-bool Blocked(const Car* c);
 // Status for the toast: "loading", "ready", "failed: ..."
 std::string StateText(const Car& c);
 

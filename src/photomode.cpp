@@ -1667,11 +1667,6 @@ void StartMoving() {
 void FinishPlacing(bool keep) {
   if (g->placingGuy) return FinishPlacingGuy(keep);
   composite::Car* c = ChosenCar();
-  // Not where another car stands (user 2026-11-12: a car placed over another one ended up on its roof): placing goes on.
-  if (keep && c && composite::Blocked(c)) {
-    Toast("Too close to a car");
-    return;
-  }
   g->placing = false;
   if (!g->placingNew) {  // Move: placed, or back where it stood
     if (c) {

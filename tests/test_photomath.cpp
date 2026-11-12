@@ -695,21 +695,6 @@ TEST(MagazineCustomShapeAndBackgroundNames) {
   CHECK(!magazine::BackgroundOf("Mybackground", &cover));
 }
 
-// Composition placing (user 2026-11-12): footprints of two cars on the ground.
-TEST(CompositeFootprintsOverlap) {
-  using composite::Footprint;
-  const Vec3 mn{-2.2f, -0.9f, 0}, mx{2.2f, 0.9f, 0};
-  const Footprint a{{0, 0, 0}, {1, 0, 0}, mn, mx};
-  CHECK(composite::FootprintsOverlap(a, {{3, 0, 0}, {1, 0, 0}, mn, mx}, 0.1f));     // nose to tail, 1.4 m in
-  CHECK(!composite::FootprintsOverlap(a, {{4.7f, 0, 0}, {1, 0, 0}, mn, mx}, 0.1f)); // 0.3 m apart (0.1 m margin each)
-  CHECK(!composite::FootprintsOverlap(a, {{0, 2.1f, 0}, {1, 0, 0}, mn, mx}, 0.1f)); // side by side, 0.3 m gap
-  CHECK(composite::FootprintsOverlap(a, {{0, 1.8f, 0}, {1, 0, 0}, mn, mx}, 0.1f));  // touching sides
-  CHECK(composite::FootprintsOverlap(a, {{0, 0, 0}, {0, 1, 0}, mn, mx}, 0.f));      // crossing, same spot
-  // Turned 45 degrees beside the first: its corner reaches 2.2 * 0.71 + 0.9 * 0.71 = 2.19 m from its centre.
-  CHECK(!composite::FootprintsOverlap(a, {{0, 3.2f, 0}, {0.7071f, 0.7071f, 0}, mn, mx}, 0.f));
-  CHECK(composite::FootprintsOverlap(a, {{0, 2.8f, 0}, {0.7071f, 0.7071f, 0}, mn, mx}, 0.f));
-}
-
 TEST(MagazineGreysAspectAndWatermarkRows) {
   CHECK(!magazine::GreyedByMagazine(0, true));
   CHECK(magazine::GreyedByMagazine(3, true));

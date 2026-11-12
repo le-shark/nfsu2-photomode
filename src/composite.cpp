@@ -1481,37 +1481,6 @@ int TakeFailed() {
   return -1;
 }
 
-// The footprint test for placing (FootprintsOverlap): car c where it stands now (c.at / c.headingDeg, t = 0) against
-// every active World car (player, racers, traffic) but c's own real car, and against Composition's other cars. The box: the model's own when known, else a mid-size car.
-bool Blocked(const Car* c) {
-  if (!c) return false;
-  Pose p;
-  if (!Compute(*c, 0, &p)) return false;
-  Footprint me{p.pos, p.rows[0], {-kCarHalfLen, -kCarHalfWid, 0}, {kCarHalfLen, kCarHalfWid, 0}};
-  if (c->spawn && c->spawn->fe) CriLocalBox(At<uint8_t*>(c->spawn->fe, kFeCri), &me.mn, &me.mx);
-  constexpr float kMargin = 0.15f;
-  uint8_t* cars[64];
-  const int n = ActiveCars(cars, 64);
-  const uint8_t* own = HasReal(*c) ? c->spawn->real : nullptr;
-  for (int i = 0; i < n; ++i) {
-    if (!cars[i] || cars[i] == own) continue;
-    Vec3 axes[3];
-    CarAxes(cars[i], axes);
-    Footprint o{CarPosition(cars[i]), axes[0], {-kCarHalfLen, -kCarHalfWid, 0}, {kCarHalfLen, kCarHalfWid, 0}};
-    CarLocalBox(cars[i], &o.mn, &o.mx);
-    if (std::fabs(o.pos.z - me.pos.z) < 4 && FootprintsOverlap(me, o, kMargin)) return true;
-  }
-  // Composition's own cars, real or not ([game] 2026-11-12: its real cars are not in ActiveCars).
-  for (const Car& o : s.cars) {
-    if (&o == c || o.kind != Kind::Spawned) continue;
-    CarPose q;
-    if (!PoseAt(o.car, 0, &q)) continue;
-    const Footprint f{q.pos, q.axis[0], q.boxMin, q.boxMax};
-    if (std::fabs(f.pos.z - me.pos.z) < 4 && FootprintsOverlap(me, f, kMargin)) return true;
-  }
-  return false;
-}
-
 std::string StateText(const Car& c) {
   if (c.kind == Kind::Borrowed || !c.spawn) return "";
   switch (c.spawn->state) {
