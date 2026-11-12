@@ -15,6 +15,7 @@
 
 #include "composite_math.h"
 #include "crowd.h"
+#include "pooldiag.h"
 #include "realcar.h"
 #include "skinslots.h"
 #include "u2sdk/game.h"
@@ -337,6 +338,7 @@ struct Spawn {
   uint8_t* fe = nullptr;
   SpawnState state = SpawnState::Waiting;
   std::string why;
+  bool failNoted = false;  // TakeFailed reported it
   int model = 0, skin = 0;
   DWORD loadMs = 0;
   int freeBefore = 0;
@@ -638,8 +640,10 @@ void StartLoad(Car& c) {
   sp.skin = skin;
   RidePrepare(sp.ride, nullptr, 0, 1, 1, 1);
   skinslots::Apply(sp.ride, sp.skin);
+  pooldiag::Check("before a Composition car load");
   sp.handle = Loader_Load(kLoader, nullptr, sp.ride, 0, 0);
   Loader_Commit(kLoader, nullptr, 0, 0);
+  pooldiag::Check("after a Composition car load started");
   sp.loadMs = GetTickCount();
   sp.state = SpawnState::Loading;
   U2LOG("composite: load %s (model %d, type %d) h=%08X skin %d; car memory free %d KB, largest %d KB (purged %d)",
@@ -647,6 +651,7 @@ void StartLoad(Car& c) {
 }
 
 void FinishLoad(Car& c) {
+  pooldiag::Check("a Composition car loaded");
   Spawn& sp = *c.spawn;
   sp.fe = static_cast<uint8_t*>(GameMalloc(kFeCarSize));
   if (!sp.fe) {
@@ -1058,6 +1063,7 @@ void MaskPass() {
   int n = 0;
   for (uint8_t* car = At<uint8_t*>(list, 0); car && car != list && n < 99; car = At<uint8_t*>(car, 0), ++n)
     MaskCar(car, view, viewId);  // all queued, one flush
+  crowd::SubmitPlaced(view);  // Composition's people too (user 2026-11-12), same queue and flush as the ghost person
   Flush();
   g_ghostRound = 0;
   if (nLights >= 0) RestoreLightOrder(order, nLights);
@@ -1182,6 +1188,7 @@ void Tick() {
     }
     if (sp.state == SpawnState::Waiting) StartLoad(c);
     else if (sp.state == SpawnState::Loading) {
+      pooldiag::Check("while a Composition car loads");
       if (Loader_IsLoaded(kLoader, nullptr, sp.handle)) FinishLoad(c);
       else if (GetTickCount() - sp.loadMs > 20000) {
         U2LOG("composite: %s did not load in 20 s", c.name.c_str());
@@ -1309,7 +1316,9 @@ Car* AddSpawned(const Vec3& at, float headingDeg, int model) {
     g_addError = "No more cars (7 at most)";
     return nullptr;
   }
+  pooldiag::Check("Add Car");
   GrowCarPool();
+  pooldiag::Check("after the car pool grew");
   const int skin = FreeSkin();
   if (!skin) {
     g_addError = skinslots::Ready() ? "No free paint slot" : "Car paint not available (see the log)";
@@ -1368,6 +1377,7 @@ void CycleModel(int dir) {
   sp.model = model;
   c->name = ModelName(model);
   sp.state = SpawnState::Waiting;
+  sp.failNoted = false;
   sp.why.clear();
 }
 
@@ -1458,6 +1468,48 @@ void TurnReal(Car* c, float deltaDeg) {
   const float h = WrapDeg(realcar::HeadingDeg(c->spawn->real) + deltaDeg);
   realcar::Turn(c->spawn->real, h);
   SyncFromReal(*c);
+}
+
+int TakeFailed() {
+  for (int i = 0; i < Count(); ++i) {
+    Car& c = s.cars[i];
+    if (c.kind == Kind::Spawned && c.spawn && c.spawn->state == SpawnState::Failed && !c.spawn->failNoted) {
+      c.spawn->failNoted = true;
+      return i;
+    }
+  }
+  return -1;
+}
+
+// The footprint test for placing (FootprintsOverlap): car c where it stands now (c.at / c.headingDeg, t = 0) against
+// every active World car (player, racers, traffic) but c's own real car, and against Composition's other cars. The box: the model's own when known, else a mid-size car.
+bool Blocked(const Car* c) {
+  if (!c) return false;
+  Pose p;
+  if (!Compute(*c, 0, &p)) return false;
+  Footprint me{p.pos, p.rows[0], {-kCarHalfLen, -kCarHalfWid, 0}, {kCarHalfLen, kCarHalfWid, 0}};
+  if (c->spawn && c->spawn->fe) CriLocalBox(At<uint8_t*>(c->spawn->fe, kFeCri), &me.mn, &me.mx);
+  constexpr float kMargin = 0.15f;
+  uint8_t* cars[64];
+  const int n = ActiveCars(cars, 64);
+  const uint8_t* own = HasReal(*c) ? c->spawn->real : nullptr;
+  for (int i = 0; i < n; ++i) {
+    if (!cars[i] || cars[i] == own) continue;
+    Vec3 axes[3];
+    CarAxes(cars[i], axes);
+    Footprint o{CarPosition(cars[i]), axes[0], {-kCarHalfLen, -kCarHalfWid, 0}, {kCarHalfLen, kCarHalfWid, 0}};
+    CarLocalBox(cars[i], &o.mn, &o.mx);
+    if (std::fabs(o.pos.z - me.pos.z) < 4 && FootprintsOverlap(me, o, kMargin)) return true;
+  }
+  // Composition's own cars, real or not ([game] 2026-11-12: its real cars are not in ActiveCars).
+  for (const Car& o : s.cars) {
+    if (&o == c || o.kind != Kind::Spawned) continue;
+    CarPose q;
+    if (!PoseAt(o.car, 0, &q)) continue;
+    const Footprint f{q.pos, q.axis[0], q.boxMin, q.boxMax};
+    if (std::fabs(f.pos.z - me.pos.z) < 4 && FootprintsOverlap(me, f, kMargin)) return true;
+  }
+  return false;
 }
 
 std::string StateText(const Car& c) {

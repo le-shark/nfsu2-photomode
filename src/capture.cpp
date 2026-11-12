@@ -1,5 +1,7 @@
 #include "capture.h"
 
+#include <cstring>
+
 #include <d3d9.h>
 #include <windows.h>
 
@@ -174,7 +176,8 @@ void Capture::Abort(const char* reason) {
   U2LOG("capture aborted: %s", reason);
   active_ = false;
   Release();
-  Notify(std::string("Capture failed: ") + reason);
+  // The header is short: "Capture cancelled" when the user cancelled (found 2026-11-12: "Capture failed: cancell...").
+  Notify(std::strcmp(reason, "cancelled") == 0 ? std::string("Capture cancelled") : std::string("Capture failed: ") + reason);
 }
 
 float Capture::Progress() const {

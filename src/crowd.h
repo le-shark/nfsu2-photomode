@@ -32,6 +32,9 @@ void SetGhost(int i, bool ghost);
 bool HasGhost();
 // The ghost people's strips into the draw queue for `view` (composite.cpp flushes them in its two rounds).
 void SubmitGhosts(void* view);
+// The placed (not see-through) people's strips into the draw queue for `view`: Magazine Background's mask round keeps
+// them in the cut-out like the cars (user 2026-11-12).
+void SubmitPlaced(void* view);
 // Removes everyone and unloads the bundle. Must run before the world runs again (photo mode closing).
 void Clear();
 // The shadow hook (crowd pass 0x611060); without it the people have no ground shadow.

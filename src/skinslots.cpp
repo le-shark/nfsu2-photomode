@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "pooldiag.h"
 #include "u2sdk/log.h"
 #include "u2sdk/game.h"
 #include "u2sdk/mem.h"
@@ -36,11 +37,12 @@ constexpr uint32_t kTpk = 0xB3300000, kInfo = 0xB3310000, kData = 0xB3320000, kH
 constexpr char kPath[] = "PhotoMode\\CompositionSkins.tpk";
 constexpr size_t kRecord = 0x7C;
 
+enum { kSkin, kWheel, kSpinner };
 struct Tex {
   uint32_t hash;
   std::string name;
   int w, h, lw, lh;
-  bool skin;
+  int kind;  // kSkin, kWheel, kSpinner
   uint32_t offset = 0, size = 0;
 };
 
@@ -101,8 +103,12 @@ const uint8_t* Template(const char* name, int w, int h) {
 
 void Fill(uint8_t* px, const Tex& t) {
   auto p = reinterpret_cast<uint32_t*>(px);
-  if (!t.skin) {
+  if (t.kind == kWheel) {
     std::fill(p, p + t.w * t.h, 0xFF0000FFu);  // DUMMY_WHEEL1's fill (vanilla data)
+    return;
+  }
+  if (t.kind == kSpinner) {  // painted by every load of a spinner car (CompositeSkin 0x61E040); black until then
+    std::fill(p, p + t.w * t.h, 0xFF000000u);
     return;
   }
   std::fill(p, p + t.w * t.h, 0xBF000000u);  // DUMMY_SKIN1's fill and its seven 4 x 4 colour markers (vanilla data)
@@ -132,8 +138,11 @@ struct Writer {
 bool Build() {
   std::vector<Tex> tex;
   for (int k = 1; k <= kCount; ++k) {
-    tex.push_back({StringHash(Name("SKIN", k).c_str()), Name("SKIN", k), 512, 512, 9, 9, true});
-    tex.push_back({StringHash(Name("WHEEL", k).c_str()), Name("WHEEL", k), 128, 128, 7, 7, false});
+    tex.push_back({StringHash(Name("SKIN", k).c_str()), Name("SKIN", k), 512, 512, 9, 9, kSkin});
+    tex.push_back({StringHash(Name("WHEEL", k).c_str()), Name("WHEEL", k), 128, 128, 7, 7, kWheel});
+    // Spinner paint (user 2026-11-12: every spinner car showed the paint of the car loaded last). DUMMY_SPINNER1 is
+    // 64 x 64 A8R8G8B8, one mip, in both installs (research 2026-11-12-composition-crash-paint-layers.md section 2).
+    tex.push_back({StringHash(Name("SPINNER", k).c_str()), Name("SPINNER", k), 64, 64, 6, 6, kSpinner});
   }
   std::sort(tex.begin(), tex.end(), [](const Tex& a, const Tex& b) { return a.hash < b.hash; });
   uint32_t off = 0;
@@ -145,6 +154,7 @@ bool Build() {
   const uint32_t pixelBytes = off;
   const uint8_t* skinTmpl = Template("DUMMY_SKIN1", 512, 512);
   const uint8_t* wheelTmpl = Template("DUMMY_WHEEL1", 128, 128);
+  const uint8_t* spinnerTmpl = Template("DUMMY_SPINNER1", 64, 64);
   const uint32_t key = StringHash(kPath);
 
   Writer w;
@@ -172,7 +182,7 @@ bool Build() {
   w.begin(kRecords);
   for (const Tex& t : tex) {
     uint8_t r[kRecord];
-    Record(r, t, t.skin ? skinTmpl : wheelTmpl);
+    Record(r, t, t.kind == kSkin ? skinTmpl : t.kind == kWheel ? wheelTmpl : spinnerTmpl);
     w.b.insert(w.b.end(), r, r + kRecord);
   }
   w.end();
@@ -223,14 +233,16 @@ bool Build() {
   LoadChunks(g_buf, static_cast<int>(total));
   const uint8_t* first = GetTextureInfo(SkinHash(1), 0, 0);
   const uint8_t* wheel = GetTextureInfo(StringHash(Name("WHEEL", 1).c_str()), 0, 0);
-  U2LOG("skinslots: %d paint slots loaded (%zu KB in memory): PHOTOMODE_SKIN1 %p (%dx%d, D3D %p), PHOTOMODE_WHEEL1 %p",
+  const uint8_t* spinner = GetTextureInfo(StringHash(Name("SPINNER", 1).c_str()), 0, 0);
+  U2LOG("skinslots: %d paint slots loaded (%zu KB in memory): PHOTOMODE_SKIN1 %p (%dx%d, D3D %p), PHOTOMODE_WHEEL1 %p, "
+        "PHOTOMODE_SPINNER1 %p",
         kCount, total / 1024, first, first ? *reinterpret_cast<const uint16_t*>(first + 0x44) : 0,
         first ? *reinterpret_cast<const uint16_t*>(first + 0x46) : 0,
         first && *reinterpret_cast<uint8_t* const*>(first) ? *reinterpret_cast<void* const*>(
                                                                 *reinterpret_cast<uint8_t* const*>(first) + 0x18)
                                                           : nullptr,
-        wheel);
-  return first && wheel;
+        wheel, spinner);
+  return first && wheel && spinner;
 }
 }  // namespace
 
@@ -248,7 +260,9 @@ bool Ensure() {
     g_buf = nullptr;
   }
   if (g_failed) return false;
+  pooldiag::Check("before the paint slots");
   g_loaded = Build();
+  pooldiag::Check("after the paint slots");
   if (!g_loaded) {
     g_failed = true;
     U2LOG("skinslots: not available; Composition cars cannot be painted");
@@ -259,8 +273,13 @@ bool Ensure() {
 void Apply(void* ride, int k) {
   auto r = static_cast<uint8_t*>(ride);
   SetCompositeSkin(ride, nullptr, 1);
-  if (*reinterpret_cast<uint32_t*>(r + 0x584)) *reinterpret_cast<uint32_t*>(r + 0x584) = SkinHash(k);
   *reinterpret_cast<uint32_t*>(r + 0x588) = StringHash(Name("WHEEL", k).c_str());
+  // The wheel and spinner hashes are used only with a composite skin (0x631F2A); the spinner then gets its own slot
+  // instead of the shared DUMMY_SPINNER1 (research 2026-11-12-composition-crash-paint-layers.md section 4a).
+  if (*reinterpret_cast<uint32_t*>(r + 0x584)) {
+    *reinterpret_cast<uint32_t*>(r + 0x584) = SkinHash(k);
+    *reinterpret_cast<uint32_t*>(r + 0x58C) = StringHash(Name("SPINNER", k).c_str());
+  }
 }
 
 }  // namespace photomode::skinslots

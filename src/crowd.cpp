@@ -362,6 +362,12 @@ void SubmitGhosts(void* view) {
       if (uint8_t* wm = At<uint8_t*>(p.e, 0x10)) DrawModel(wm, nullptr, view, 0);
 }
 
+void SubmitPlaced(void* view) {
+  for (Person& p : s.people)
+    if (!p.ghost && p.e)
+      if (uint8_t* wm = At<uint8_t*>(p.e, 0x10)) DrawModel(wm, nullptr, view, 0);
+}
+
 void Clear() {
   // Order [research section 8]: the people (unlinks their WorldModels), the shadow texture pointer (it points into our
   // TPK), our chunks (solids before TPKs: the walker's reverse order), the buffer, then the player's crowd setting.

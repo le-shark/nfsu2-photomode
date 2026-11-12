@@ -33,6 +33,8 @@
 #include "watermark.h"
 #include "watermark_res.h"
 #include "magazine_load.h"
+#include "pooldiag.h"
+#include "skinslots.h"
 #include "reshadelink.h"
 #include "settings.h"
 #include "u2sdk/optmenu.h"
@@ -1015,6 +1017,11 @@ void Enter(Scene scene) {
   menu::SetRowCount(static_cast<int>(g->rows.size()));
   LoadWatermarks();
   RescanMagazines();
+  // Composition's paint slots now, not inside the first Add Car (skinslots.h): only where Composition is offered.
+  if (std::find(g->rows.begin(), g->rows.end(), RowComposition) != g->rows.end()) {
+    pooldiag::Check("photo mode opened");
+    skinslots::Ensure();
+  }
   g->rangeCar = nullptr;
   CameraParams* cam = PlayerCamera();
   g->saved = Saved{Var<float>(addr::GameSpeed), Var<int>(addr::g_DepthOfFieldEnable), Var<int>(addr::g_MotionBlurEnable),
@@ -1660,6 +1667,11 @@ void StartMoving() {
 void FinishPlacing(bool keep) {
   if (g->placingGuy) return FinishPlacingGuy(keep);
   composite::Car* c = ChosenCar();
+  // Not where another car stands (user 2026-11-12: a car placed over another one ended up on its roof): placing goes on.
+  if (keep && c && composite::Blocked(c)) {
+    Toast("Too close to a car");
+    return;
+  }
   g->placing = false;
   if (!g->placingNew) {  // Move: placed, or back where it stood
     if (c) {
@@ -1677,7 +1689,7 @@ void FinishPlacing(bool keep) {
   } else if (c) {
     c->ghost = false;
     composite::MakeReal(c);  // a real game car from here on (now, or once its model has loaded)
-    Toast(CarLabel(c) + " placed");
+    Toast(CarLabel(c) + " placed");  // a load that fails later is reported then (DropFailedCars)
   }
   RestartPreview();
   SwitchMenu(MenuScreen::Composition, RowAddCar);
@@ -1713,6 +1725,29 @@ void RemoveChosen() {
   Toast(name + " removed");
   RestartPreview();
   SwitchMenu(MenuScreen::Composition, SpawnedCount() ? RowSelectCar : RowAddCar);
+}
+
+// A spawned car whose load failed (composite::TakeFailed) is taken out at once with the reason (user 2026-11-12: "placed"
+// was shown for a car that never loaded). One being placed or moved stops being placed first.
+void DropFailedCars() {
+  for (int i; (i = composite::TakeFailed()) >= 0;) {
+    composite::Select(i);
+    composite::Car* c = ChosenCar();
+    if (!c) continue;
+    const std::string msg = CarLabel(c) + " could not be loaded (" + composite::StateText(*c).substr(8) + ")";
+    U2LOG("composite: %s", msg.c_str());
+    const bool wasPlaced = g->placing && !g->placingGuy;
+    if (wasPlaced) g->placing = false;
+    ForgetCarPointer(c);
+    composite::RemoveSelected();
+    if (!ChosenCar())
+      for (int k = 0; k < composite::Count(); ++k)
+        if (composite::Get(k)->kind == composite::Kind::Spawned) composite::Select(k);
+    Toast(msg);
+    RestartPreview();
+    if (g->state != State::Off && (wasPlaced || g->menuScreen == MenuScreen::Move))
+      SwitchMenu(MenuScreen::Composition, SpawnedCount() ? RowSelectCar : RowAddCar);
+  }
 }
 
 void SelectNextCar(int dir) {
@@ -2379,7 +2414,10 @@ void Tick() {
       }
     }
   }
-  if (!InGarage()) composite::Tick();  // spawned cars' loads
+  if (!InGarage()) {
+    composite::Tick();  // spawned cars' loads
+    DropFailedCars();
+  }
   composite::SetDrawState(g->state != State::Off && !InGarage(), g->compositeT);
   if (!menu::Open()) {
     // SwitchMenu closed it to rebuild the rows: the old package may take a frame or two to go.

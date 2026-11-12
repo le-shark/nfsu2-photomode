@@ -8,8 +8,10 @@
 // texture is missing draws the body with a texture that does not exist (investigation agents 2026-11-10 / 2026-11-11).
 //
 // So photo mode brings its own: a texture pack built in memory with kCount PHOTOMODE_SKIN<n> (512 x 512 A8R8G8B8, as
-// DUMMY_SKIN1) and PHOTOMODE_WHEEL<n> (128 x 128, as DUMMY_WHEEL1) textures, loaded once through the game's chunk
-// loader (0x577AB0, as the crowd bundle) and never unloaded. No game file is touched.
+// DUMMY_SKIN1), PHOTOMODE_WHEEL<n> (128 x 128, as DUMMY_WHEEL1) and PHOTOMODE_SPINNER<n> (64 x 64) textures, loaded
+// once through the game's chunk loader (0x577AB0, as the crowd bundle) and never unloaded. No game file is touched.
+// Built when photo mode opens in free roam (photomode.cpp Enter), not inside the first Add Car (2026-11-12: spreads the
+// main thread's pool-0 work; research 2026-11-12-composition-crash-paint-layers.md section 4c).
 #include <cstdint>
 
 namespace photomode::skinslots {
@@ -21,8 +23,9 @@ bool Ensure();
 bool Ready();
 uint32_t SkinHash(int k);  // bStringHash("PHOTOMODE_SKIN<k>")
 // The ride's paint slot k: the game's own SetCompositeSkin (0x61C280: +0x584 skin, +0x588 wheel, +0x58C spinner) with
-// slot 1, then +0x584 / +0x588 moved to ours (the skin stays 0 when the car type has no composite skin, 0x61C2B3).
-// The spinner stays DUMMY_SPINNER1 (shared; a spinner shows the paint of the car painted last).
+// slot 1, then all three moved to ours (the skin stays 0 when the car type has no composite skin, 0x61C2B3; the spinner
+// then stays the game's, unused). PHOTOMODE_SPINNER<k>: 64 x 64 as DUMMY_SPINNER1 (user 2026-11-12: with the shared
+// DUMMY_SPINNER1 every spinner car, the player's too, showed the spinner paint of the car loaded last).
 void Apply(void* ride, int k);
 
 }  // namespace photomode::skinslots

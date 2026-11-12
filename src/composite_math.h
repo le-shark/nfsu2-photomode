@@ -82,4 +82,45 @@ inline float WrapDeg(float d) {
   return d;
 }
 
+// Whether two cars' footprints overlap on the ground (user 2026-11-12: a car placed where another stands ended up on
+// its roof). Each car: its position, forward axis (only x / y used) and its own box (x forward, y left; metres from the
+// position), grown by margin on every side. Separating axis test of the two rectangles in x / y.
+struct Footprint {
+  Vec3 pos, fwd, mn, mx;
+};
+inline bool FootprintsOverlap(const Footprint& a, const Footprint& b, float margin) {
+  auto corners = [margin](const Footprint& f, float out[4][2]) {
+    float fx = f.fwd.x, fy = f.fwd.y;
+    const float n = std::sqrt(fx * fx + fy * fy);
+    if (n < 1e-4f) fx = 1, fy = 0;
+    else fx /= n, fy /= n;
+    const float lx = -fy, ly = fx;  // left
+    const float xs[2] = {f.mn.x - margin, f.mx.x + margin}, ys[2] = {f.mn.y - margin, f.mx.y + margin};
+    for (int i = 0; i < 4; ++i) {
+      const float x = xs[i & 1], y = ys[i >> 1];
+      out[i][0] = f.pos.x + fx * x + lx * y;
+      out[i][1] = f.pos.y + fy * x + ly * y;
+    }
+  };
+  float ca[4][2], cb[4][2];
+  corners(a, ca);
+  corners(b, cb);
+  auto separated = [&](float ax, float ay) {
+    float a0 = 1e30f, a1 = -1e30f, b0 = 1e30f, b1 = -1e30f;
+    for (int i = 0; i < 4; ++i) {
+      const float pa = ca[i][0] * ax + ca[i][1] * ay, pb = cb[i][0] * ax + cb[i][1] * ay;
+      a0 = pa < a0 ? pa : a0, a1 = pa > a1 ? pa : a1;
+      b0 = pb < b0 ? pb : b0, b1 = pb > b1 ? pb : b1;
+    }
+    return a1 < b0 || b1 < a0;
+  };
+  for (const float(*c)[2] : {ca, cb})
+    for (int e = 0; e < 2; ++e) {  // two edge directions per rectangle (corners 0-1 along x, 0-2 along y)
+      const int j = e == 0 ? 1 : 2;
+      const float ex = c[j][0] - c[0][0], ey = c[j][1] - c[0][1];
+      if (separated(-ey, ex)) return false;
+    }
+  return true;
+}
+
 }  // namespace photomode::composite
