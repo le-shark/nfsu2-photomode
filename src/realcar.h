@@ -30,7 +30,7 @@ void Place(uint8_t* car, const Vec3& origin, float headingDeg);
 // Teleport, at rest: turned to headingDeg about its own centre of gravity.
 void Turn(uint8_t* car, float headingDeg);
 void SetShown(uint8_t* car, bool shown);
-// What its driver holds while the world runs: speed (0 = parked: no pedals; a car that drove brakes to a stop) and the
+// What its driver holds while the world runs: speed (0 = parked: brake held; a car that drove brakes to a stop) and the
 // front wheels' angle (+ = left).
 void SetDrive(uint8_t* car, float kmh, float steerDeg);
 // The world is about to run (Drive, an exposure with a shutter): every car with a speed starts at it, from where it is.

@@ -141,7 +141,7 @@ bool ToPhysics(RealCar& r) {
 }
 
 // The driver: steering angle as set, gas / brake toward the set speed (a P loop with a holding share of gas), automatic
-// gears. Parked cars (speed 0) that never drove keep the controller's zero pedals, as a traffic car woken by a hit.
+// gears. Parked cars (speed 0) that never drove hold the brake once a hit wakes them.
 void Drive(RealCar& r) {
   if (At<int>(r.car, kMode) != kModePhysics) return;
   uint8_t* ctrl = At<uint8_t*>(r.car, kCtrl);
@@ -150,7 +150,16 @@ void Drive(RealCar& r) {
   // (0x5A2C2F / 0x5A5711 write Car+0x40E from it), so SetDrive's parked-car wheel write does not reach it. [game]
   // 2026-11-08: a kept car woke into mode 3 at rest after photo mode closed, and Steer no longer turned its wheels.
   At<int16_t>(ctrl, kSteerWord) = static_cast<int16_t>(std::lround(r.steerDeg * 65536.f / 360.f));
-  if (r.kmh <= 0 && !r.drove) return;
+  if (r.kmh <= 0 && !r.drove) {
+    // Parked, woken into mode 3 by a hit: it stands in neutral (the teleport's car-state reset puts gear 1 at CS+0x3F4,
+    // 0x59F971; the new mover copies it, 0x5A2B0D; request 1 leaves the gear alone, 0x5AB364) with no brake (the base
+    // controller ctor zeroes the pedals, 0x423383..0x42338F) [checked], so it rolled freely away from the push ([game]
+    // 2026-11-14, tester: "they drive away in reverse gear"). A parked car holds its brake (locked at > 0.95, 0x5AB1B0).
+    At<float>(ctrl, kGas) = 0;
+    At<float>(ctrl, kHandbrake) = 0;
+    At<float>(ctrl, kBrake) = 1.f;
+    return;
+  }
   const float target = r.kmh / 3.6f, v = At<float>(r.car, kSpeed), e = target - v;
   At<int>(ctrl, kGear) = -1;
   At<float>(ctrl, kHandbrake) = 0;
@@ -259,6 +268,19 @@ float WrapDegF(float d) {
   return d;
 }
 
+// The set steering angle, shown at once. The teleport zeroes both the drawn wheel angle Car+0x40E (0x5F5303, and the
+// car-state reset 0x59F880 at CS+0x3CE) and the controller's steer word (0x5F53B7) [checked], so after every teleport
+// the wheels stood straight: [game] 2026-11-14 (tester): Heading put the wheels back to zero, and in a shutter photo
+// the driving cars' wheels went back to zero. In mode 3 the mover's post step only slews Car+0x40E toward the word at
+// 120 deg/s ([0x78AF80], 0x5A2B71..0x5A2C2F) [checked], so a 30 deg steer took 0.25 s to show again, longer than most
+// exposures. Writing both puts the slew at its target; the mover takes the word each update (0x5AAF55).
+void ShowSteer(RealCar& r) {
+  const int w = static_cast<int>(std::lround(r.steerDeg * 65536.f / 360.f));
+  if (uint8_t* ctrl = At<uint8_t*>(r.car, kCtrl)) At<int16_t>(ctrl, kSteerWord) = static_cast<int16_t>(w);
+  At<uint16_t>(r.car, kSteerAngle) = static_cast<uint16_t>(w & 0xFFFF);
+  for (int i = 0; i < 2; ++i) BuildWheel(r.car + 0x40, nullptr, i);
+}
+
 // The teleport takes the centre of gravity (Car+0x60) and a heading, then the game's ground snap settles the car, so
 // where it is drawn (Car+0x50, rows Car+0x90) ends up a little off what a computed centre aims at ([game] 2026-11-08:
 // placed cars a bit off the preview, and shifting when a photo started the cars). So place by measurement: teleport,
@@ -281,6 +303,7 @@ void PlaceExact(RealCar& r, const Vec3& origin, float headingDeg, float speedMs)
     if (std::fabs(ex) < 0.01f && std::fabs(ey) < 0.01f && std::fabs(eh) < 0.05f) break;
     cx += ex, cy += ey, h += eh;
   }
+  ShowSteer(r);
   U2LOG("realcar %d: placed after %d teleports, left off by %.3f %.3f m, %.2f deg", r.slot + 1, tries + (tries < 3),
         ex, ey, eh);
 }
@@ -420,12 +443,7 @@ void SetDrive(uint8_t* car, float kmh, float steerDeg) {
   r->kmh = kmh;
   if (steerDeg == r->steerDeg) return;
   r->steerDeg = steerDeg;
-  // Shown at once while parked (user 2026-11-08: the wheels did not turn with Steer): the front wheels' angle Car+0x40E
-  // and their matrices, as the Wheel Angle row does; a driven car's mover takes it from the controller word itself.
-  if (At<int>(r->car, kMode) != kModePhysics) {
-    At<uint16_t>(r->car, kSteerAngle) = static_cast<uint16_t>(std::lround(steerDeg * 65536.f / 360.f) & 0xFFFF);
-    for (int i = 0; i < 2; ++i) BuildWheel(r->car + 0x40, nullptr, i);
-  }
+  ShowSteer(*r);  // at once, parked or not (user 2026-11-08: the wheels did not turn with Steer)
 }
 
 void Kick() {
