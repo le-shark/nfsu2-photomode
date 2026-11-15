@@ -449,7 +449,17 @@ void SetDrive(uint8_t* car, float kmh, float steerDeg) {
 void Kick() {
   if (!g_world || World() != g_world) return;
   for (RealCar& r : g_cars) {
-    if (r.kmh <= 0 || !r.car[kDrawn]) continue;
+    if (r.retired || !r.car[kDrawn]) continue;
+    if (r.kmh <= 0) {
+      // Speed 0 is instant like every other speed (user 2026-11-15): a car that was driving stands still from here on,
+      // where it is drawn, its steering kept (it used to brake to a stop over the next exposures). Parked cars untouched.
+      if (!r.drove) continue;
+      const float* o = reinterpret_cast<const float*>(r.car + kPos);
+      PlaceExact(r, {o[0], o[1], o[2]}, RowsHeadingDeg(r.car), 0.f);
+      r.drove = false;  // Drive now holds its brake (the woken-parked rule)
+      U2LOG("realcar %d: stopped (speed 0), steer %.1f deg", r.slot + 1, r.steerDeg);
+      continue;
+    }
     CarSection(r.car, nullptr);
     if (!ToPhysics(r)) {
       U2LOG("realcar %d: not started (no track section loaded under it)", r.slot + 1);
