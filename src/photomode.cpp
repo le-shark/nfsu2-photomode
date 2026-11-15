@@ -1407,29 +1407,35 @@ void EndCapture() {
 // mode (UpdateTags).
 bool AimGround(Vec3* at);
 int CursorRow();
-constexpr const char* kFooterAdd = "Enter - Add Car    Esc - Back";
-constexpr const char* kFooterSelect = "Enter - Select    Esc - Back";
-constexpr const char* kFooterPlacing = "Enter - Place Car    Q/E - Rotate    Esc - Cancel";
-constexpr const char* kFooterBack = "Esc - Back";
-constexpr const char* kFooterSpeed = "Enter - Your Speed    Esc - Back";
-
-constexpr const char* kFooterAddGuy = "Enter - Add Person    Esc - Back";
-constexpr const char* kFooterPlacingGuy = "Enter - Place Person    Q/E - Rotate    Esc - Cancel";
+// User 2026-11-15: no Enter hint on Add Car / Add Person (the row says it), and "Place Car" overflowed the footer. Each
+// text has a pad twin (the pad layout below, HandlePadMenu), shown while the last input was the pad (padHint).
+struct Footer {
+  const char* keys;
+  const char* pad;
+};
+constexpr Footer kFooterSelect = {"Enter - Select    Esc - Back", "A - Select    B - Back"};
+constexpr Footer kFooterPlacing = {"Enter - Place    Q/E - Rotate    Esc - Cancel", "A - Place    LB/RB - Rotate    B - Cancel"};
+constexpr Footer kFooterBack = {"Esc - Back", "B - Back"};
+constexpr Footer kFooterSpeed = {"Enter - Your Speed    Esc - Back", "A - Your Speed    B - Back"};
+constexpr Footer kFooterMain = {kFooterKeys, kFooterPad};
+constexpr Footer kFooterOpen = {kFooterKeys, "B - Hide/Show UI    A - Open"};  // the Composition / Magazine rows
 
 const char* FooterText() {
+  const Footer* f = &kFooterMain;
   switch (g->menuScreen) {
     case MenuScreen::Composition:
-      return g->placing ? (g->placingGuy ? kFooterPlacingGuy : kFooterPlacing)
-             : CursorRow() == RowSelectCar || CursorRow() == RowSelectGuy ? kFooterSelect
-             : CursorRow() == RowKeepCars  ? kFooterBack
-             : CursorRow() == RowAddGuy    ? kFooterAddGuy
-                                           : kFooterAdd;
-    case MenuScreen::Move:
-      return g->placing ? kFooterPlacing : CursorRow() == RowCarSpeed ? kFooterSpeed : kFooterBack;
-    case MenuScreen::Guy: return g->placing ? kFooterPlacingGuy : kFooterBack;
-    case MenuScreen::Magazine: return kFooterBack;
-    default: return g->padHint ? kFooterPad : kFooterKeys;
+      f = g->placing ? &kFooterPlacing
+          : CursorRow() == RowSelectCar || CursorRow() == RowSelectGuy ? &kFooterSelect
+                                                                       : &kFooterBack;
+      break;
+    case MenuScreen::Move: f = g->placing ? &kFooterPlacing : CursorRow() == RowCarSpeed ? &kFooterSpeed : &kFooterBack; break;
+    case MenuScreen::Guy: f = g->placing ? &kFooterPlacing : &kFooterBack; break;
+    case MenuScreen::Magazine: f = &kFooterBack; break;
+    default:
+      if (CursorRow() == RowComposition || CursorRow() == RowMagazineMenu) f = &kFooterOpen;
+      break;
   }
+  return g->padHint ? f->pad : f->keys;
 }
 // The footer follows the screen, the cursor's row and placing; set only when it changes (u2sdk optmenu SetFooter).
 void SyncFooter() {
@@ -2139,8 +2145,9 @@ void HandleCompositeKeys(float dt) {
   // Shift x4, Ctrl x0.25; WASD stay the camera. The see-through preview turns; the real car takes the heading on Enter.
   // A guy being placed or moved turns the same way (user 2026-11-08: "move and place like car").
   if (g->placing) {
-    const float turn = (in.KeyDown('Q') ? 1.f : 0.f) - (in.KeyDown('E') ? 1.f : 0.f);
-    const float mul = in.KeyDown(VK_SHIFT) ? 4.f : in.KeyDown(VK_CONTROL) ? 0.25f : 1.f;
+    // Pad (user 2026-11-15): LB / RB, as Q / E; roll is off while placing (HandleControls).
+    const float turn = (in.KeyDown('Q') || in.PadDown(PadLB) ? 1.f : 0.f) - (in.KeyDown('E') || in.PadDown(PadRB) ? 1.f : 0.f);
+    const float mul = in.KeyDown(VK_SHIFT) || in.PadDown(PadLS) ? 4.f : in.KeyDown(VK_CONTROL) || in.PadDown(PadRS) ? 0.25f : 1.f;
     if (turn != 0 && g->placingGuy && HasGuy()) {
       crowd::Place(g->guy, crowd::PosOf(g->guy), crowd::FacingOf(g->guy) + turn * 60.f * mul * dt);
       RestartPreview();
@@ -2176,7 +2183,22 @@ void HandleControls(float dt) {
     MenuBack();  // one step back (SyncFeSelectCancel keeps this Esc from the FE)
     return;
   }
-  if (in.KeyPressed('H') || in.PadPressed(PadB)) g->uiHidden = !g->uiHidden;
+  // Pad on the Composition / Magazine screens (user 2026-11-15, tester: they worked with the keyboard only): A is Enter
+  // on the cursor's row (place, select, open), B is Esc (cancel, back). On the main list A opens the Composition and
+  // Magazine rows and takes the picture elsewhere; B hides the UI.
+  if (g->menuScreen != MenuScreen::Main && g->backGuard <= 0 && in.PadPressed(PadB)) {
+    if (g->uiHidden) g->uiHidden = false;  // hidden (H): B shows it again first
+    else MenuBack();
+    return;
+  }
+  if (in.PadPressed(PadA) && !g->uiHidden) {
+    const int row = CursorRow();
+    if (g->menuScreen != MenuScreen::Main || row == RowComposition || row == RowMagazineMenu) {
+      if (IsRowEnabled(row)) Activate(row);
+      return;
+    }
+  }
+  if (in.KeyPressed('H') || (g->menuScreen == MenuScreen::Main && in.PadPressed(PadB))) g->uiHidden = !g->uiHidden;
   if (in.KeyPressed('T') && !InGarage()) g->racerTags = !g->racerTags;  // racers only
   // The garage has no rain; a DriveKey set to R stays the Drive key.
   if (in.KeyPressed('R') && !InGarage() && g->cfg.driveKey != 'R') ToggleRain();
@@ -2213,7 +2235,7 @@ void HandleControls(float dt) {
   ri.moveUp = (key('E') - key('Q')) * upKeys + pad.rt - pad.lt;
   ri.speedMul = (in.KeyDown(VK_SHIFT) || in.PadDown(PadLS)) ? 4.f : ((in.KeyDown(VK_CONTROL) || in.PadDown(PadRS)) ? 0.25f : 1.f);
   Look(&ri, pad.rx * g->cfg.stickLookSpeed * dt, pad.ry * g->cfg.stickLookSpeed * dt);
-  ri.rollDeg = (key('C') - key('Z') + button(PadRB) - button(PadLB)) * g->cfg.rollSpeed * dt;
+  ri.rollDeg = (key('C') - key('Z') + (g->placing ? 0.f : button(PadRB) - button(PadLB))) * g->cfg.rollSpeed * dt;
   UpdateRig(ri, dt);
   if (g->placing) FollowAim();  // after the camera moved: the car stays under the screen centre
 }
