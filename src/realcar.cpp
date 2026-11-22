@@ -109,6 +109,7 @@ struct RealCar {
   bool holding = false, driftBroken = false, trailMade = false;
   float setVel[3] = {};
   int holdCount = 0;
+  float fxCarry = 0;  // world time since its last tyre-effect pass (Effects at the game's frame rate)
   DWORD lastDriftLog = 0;
 };
 std::vector<RealCar> g_cars;
@@ -154,8 +155,10 @@ using TriggerFn = void(__fastcall*)(void*, void*, int, float, int, int, const fl
 auto ParticleStep = Fn<void(__fastcall*)(void*, void*, float)>(0x492E10);
 void* const kParticles = reinterpret_cast<void*>(0x8357E0);
 // Emulated rear wheelspin for the smoke (m/s of tread over the road). A drift's smoke comes from the spinning rear tyres;
-// the mode-3 tyres only see the sideways slide (v sin(drift), 7 m/s at 50 km/h and 30 deg: almost no smoke).
-float DriftSpin(float driftDeg) { return 10.f + 0.5f * std::fabs(driftDeg); }
+// the mode-3 tyres only see the sideways slide (v sin(drift), 7 m/s at 50 km/h and 30 deg: almost no smoke). In
+// proportion to the angle ([game] 2026-11-22, user: 5 degrees gave "this huge trail" with 10 m/s + 0.5 per degree): with
+// the road's 5..40 m/s smoke range, 5 deg about nothing, 15 deg light, 30 deg half, 45 deg and more full.
+float DriftSpin(float driftDeg) { return 0.8f * std::fabs(driftDeg); }
 
 uint8_t* Rb(const uint8_t* car) {
   uint8_t* mover = At<uint8_t*>(car, kMover);
@@ -351,7 +354,14 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
       CarSection(r.car, nullptr);
       if (r.retired) continue;
       if (At<int>(r.car, kMode) != kModePhysics) ApplyDrawOrigin(r);  // a snap may have run (section change)
-      Effects(r);
+      // The game runs the tyre effects once per world update, and each call emits; a shutter photo splits 1/30 s into
+      // over a hundred updates ([game] 2026-11-22 log: 127 holds in one 1/30 s photo), which would emit a burst of
+      // smoke ("it still changes when I press the shutter"). So at most once per 1/60 s of world time, as in play.
+      r.fxCarry += dt;
+      if (r.fxCarry >= 1.f / 60) {
+        r.fxCarry = 0;
+        Effects(r);
+      }
       if (r.holding) r.trailMade = true;  // the world made its real smoke: no made-up trail on top
       LogChanges(r);
     }
@@ -655,9 +665,9 @@ bool PreRoll() {
     return false;
   }
   const auto trigger = reinterpret_cast<TriggerFn>(0x61FB97 + *reinterpret_cast<const int32_t*>(at + 1));
-  // Two seconds of the car's past along its drift: the path runs at heading - drift and turns at the yaw rate Steer
+  // One second of the car's past along its drift: the path runs at heading - drift and turns at the yaw rate Steer
   // gives; the body keeps its angle to it. Emitted every 1/64 s (16 particle ticks), the particles stepped after each.
-  constexpr float kTrailSec = 2.f, kDt = 1.f / 64;
+  constexpr float kTrailSec = 1.f, kDt = 1.f / 64;  // [game] 2026-11-22, user: 2 s "too long"
   const int steps = static_cast<int>(kTrailSec / kDt);
   for (int k = steps; k >= 1; --k) {
     const float tau = k * kDt;
