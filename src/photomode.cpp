@@ -85,8 +85,8 @@ enum class Scene { None, Race, Garage };
 enum Row { RowCamera, RowFocal, RowRoll, RowTarget, RowFocusMode, RowFocus, RowAperture, RowShutter, RowFollow, RowResolution,
            RowAspect, RowCrop, RowGrid, RowWheel, RowWatermark, RowWatermarkPos, RowMagazineMenu, RowDrive, RowComposition, RowTake, RowCount,
            // The Composition screens' rows (never in the main list; RowCount itself means "no row")
-           RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading,
-           RowCarRemove, RowKeepCars,
+           RowAddCar = RowCount + 1, RowSelectCar, RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarDrift,
+           RowCarHeading, RowCarRemove, RowKeepCars,
            // User 2026-11-08: people (crowd.h), placed and moved as cars are: Add Guy / Select Guy, and the guy's screen
            RowAddGuy, RowSelectGuy, RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove,
            // User 2026-11-08: the Magazine screen (Enter on the main list's Magazine row)
@@ -1448,7 +1448,7 @@ void SyncFooter() {
 std::vector<int> RowsForScreen() {
   switch (g->menuScreen) {
     case MenuScreen::Composition: return {RowAddCar, RowSelectCar, RowAddGuy, RowSelectGuy, RowKeepCars};
-    case MenuScreen::Move: return {RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarHeading, RowCarRemove};
+    case MenuScreen::Move: return {RowCarModel, RowCarMove, RowCarSpeed, RowCarSteer, RowCarDrift, RowCarHeading, RowCarRemove};
     case MenuScreen::Guy: return {RowGuyType, RowGuyMove, RowGuyHeading, RowGuyRemove};
     case MenuScreen::Magazine: return {RowMagazine, RowCoverModel, RowBackground};
     default: return RowsFor(g->scene);
@@ -1822,6 +1822,19 @@ void Adjust(int row, int dir) {
     case RowKeepCars: g->keepCars = !g->keepCars; break;
     case RowCarSpeed: if (car) car->speedKmh = Clamp(car->speedKmh + dir * (fine ? 1.f : 10.f), 0.f, 350.f), RestartPreview(); break;
     case RowCarSteer: if (car) car->steerDeg = Clamp(car->steerDeg + dir * (fine ? 0.1f : 1.f), -40.f, 40.f), RestartPreview(); break;
+    case RowCarDrift: {
+      // User 2026-11-22: the body turns away from its path by the drift angle (+ = nose left of the direction of travel);
+      // the path (Heading - Drift, Speed, Steer) stays, so the car turns about its own centre by the change.
+      if (!car) break;
+      const float before = car->driftDeg;
+      car->driftDeg = Clamp(car->driftDeg + dir * (fine ? 1.f : 5.f), -60.f, 60.f);
+      if (std::fabs(car->driftDeg) < 0.5f) car->driftDeg = 0;
+      const float delta = car->driftDeg - before;
+      if (composite::IsReal(car)) composite::TurnReal(car, delta);
+      else car->headingDeg = composite::WrapDeg(car->headingDeg + delta);
+      RestartPreview();
+      break;
+    }
     case RowCarHeading:
       if (!car) break;
       if (composite::IsReal(car)) composite::TurnReal(car, dir * (fine ? 1.f : 5.f));  // about its own centre
@@ -1968,7 +1981,7 @@ std::string RowLabel(int row) {
                                         "Watermark", "Watermark Pos.", "Magazine",
                                         "Drive", "Composition", "Take Picture"};
   static const char* comp[RowEnd - RowAddCar] = {"Add Car", "Select Car", "Model",      "Move",
-                                                 "Speed",   "Steer",      "Heading",    "Remove Car", "Keep Cars",
+                                                 "Speed",   "Steer",      "Drift",      "Heading",    "Remove Car", "Keep Cars",
                                                  "Add Person", "Select Person", "Type",       "Move",       "Heading",
                                                  "Remove Person", "Magazine", "DVD", "Cover Model", "Background"};
   if (row >= RowAddCar && row < RowEnd) return comp[row - RowAddCar];
@@ -2035,6 +2048,9 @@ std::string RowValue(int row) {
     else if (row == RowCarSteer)
       std::fabs(c->steerDeg) < 0.05f ? std::snprintf(b, sizeof b, "Straight")
                                      : std::snprintf(b, sizeof b, "%.1f\xB0 %s", std::fabs(c->steerDeg), c->steerDeg > 0 ? "Left" : "Right");
+    else if (row == RowCarDrift)
+      c->driftDeg == 0 ? std::snprintf(b, sizeof b, "Off")
+                       : std::snprintf(b, sizeof b, "%.0f\xB0 %s", std::fabs(c->driftDeg), c->driftDeg > 0 ? "Left" : "Right");
     else if (row == RowCarHeading) std::snprintf(b, sizeof b, "%.0f\xB0", c->headingDeg < 0 ? c->headingDeg + 360 : c->headingDeg);
   }
   return b;
@@ -2433,6 +2449,8 @@ void Tick() {
   }
   if (!InGarage()) {
     composite::Tick();  // spawned cars' loads
+    // Drifting Composition cars get their smoke trail in the frozen scene (realcar.h); the preview starts again with it.
+    if (g->state == State::Active && !g->driving && realcar::PreRoll()) RestartPreview();
     DropFailedCars();
   }
   composite::SetDrawState(g->state != State::Off && !InGarage(), g->compositeT);

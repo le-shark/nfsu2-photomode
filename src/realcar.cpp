@@ -102,6 +102,13 @@ struct RealCar {
   int heldHandle = 0;
   int mode = -1, drawn = -1, section = -1, reset = -1;  // last logged
   DWORD lastSpeedLog = 0;
+  // Drift (user 2026-11-22): the body this far from the direction of travel (+ = nose left), held by HoldDrift while
+  // the world runs; wheelbase for the path's curve (Steer). driftBroken: a hit knocked it off its line, so the car is
+  // left to its own physics until the next start. trailMade: its smoke trail exists in the frozen scene (PreRoll).
+  float driftDeg = 0, wheelbase = 2.6f;
+  bool holding = false, driftBroken = false, trailMade = false;
+  float setVel[3] = {};
+  DWORD lastDriftLog = 0;
 };
 std::vector<RealCar> g_cars;
 uint8_t* g_world = nullptr;
@@ -109,6 +116,50 @@ bool g_installed = false;  // both hooks: without them a car of ours would never
 void (*g_beforeWorldDies)() = nullptr;
 
 uint8_t* World() { return Var<uint8_t*>(addr::pWorld); }
+float RowsHeadingDeg(const uint8_t* car);  // below
+float WrapDegF(float d);
+
+// ---- Drift (research docs/research/2026-11-22-composition-drift.md, workspace) ------------------------------------------
+// The mode-3 mover is Car+0x34 (0x5F485B); its rigid body RB = [mover+0x20] (post step 0x5A2C36). RB +0x20 position,
+// +0x30 rows (a 4x4 copied by 0x4012B0), +0x70 / +0x80 linear / angular momentum (the integrated state), +0xA0 velocity,
+// +0xC0 angular velocity. RigidBody::SetState 0x59B9B0 thiscall(pos*, rows*, vel*, angvel*, 0) ret 0x14 writes all of it
+// (0x59B9B0..0x59BA0C) [checked]; the game's own callers are the mode-3 init 0x5A2AC7 and 0x5A468D / 0x5A48C0 / 0x5ADC53.
+// The post step copies RB to the Car each step: velocity Car+0x70, angular velocity Car+0x110, heading Car+0x40C
+// (0x5A2C36..0x5A2D33) [checked]. Left alone a set slip dies in about 0.25 s (mode-3 tyres, 4 g per wheel), so a drift is
+// held by setting the state before every world update: our world-update hook runs at 0x60A032, before the bodies step
+// 0x60A05B, so the tyres' first sub-step sees it.
+auto RbSetState = Fn<void(__fastcall*)(void*, void*, const float*, const float*, const float*, const float*, int)>(0x59B9B0);
+// The per-car tyre-effect pass 0x5F5730 thiscall(float dist) ret 4 (skid smoke, tyre spew, drive-over...): its only
+// caller is DoTimestep's loop over the World car array (0x60A1F5), gated by dist < 150, DriverInfo+4 != 3, Car+0x998 ==
+// 0, Car+0x550 != 0, Car+0x5CC != 0 [checked]. Our cars are not in that array, so the game never smoked them (tester
+// 2026-11-15: "no smoke or wheelspin"); we run it for them after the world update.
+auto TyreEffects = Fn<void(__fastcall*)(void*, void*, float)>(0x5F5730);
+// Skid smoke per wheel i (0x5F57C0..0x5F598E) [checked]: on the ground (byte Car+0x390+i), slip s = |Car+0x3B4+8i| (two
+// floats, longitudinal and lateral, from the mode-3 tyres) above the surface's minimum (TerrainTypeInfo 0x800EE0 +
+// surface Car+0x394+4i x 0x98, min +0x60, max +0x64; road 5..40 m/s), intensity (s - min) / (max - min) times a ramp on
+// the wheel's skid timer Car+0x99C+4i (< 0.15 s nothing, < 0.7 s 0.25, < 2 s 0.5, < 4 s 0.75, then 1), emitted as effect
+// 3 on wheel position 5 + i. Rear wheels are 2 and 3 (tyre spew skips positions 5 and 6, 0x5F5A01..0x5F5A15).
+constexpr size_t kMover = 0x34, kVelocity = 0x70, kGround = 0x390, kSurface = 0x394, kSlip = 0x3B4, kSkidTimer = 0x99C,
+                 kCri = 0x554, kEffectsOff = 0x998, kEffectsOn = 0x5CC;
+constexpr uintptr_t kTerrainTable = 0x800EE0;
+constexpr int kTerrainStride = 0x98, kRoad = 1;
+// CarRenderInfo::TriggerEffect 0x615CC0 thiscall(effect, power, terrain u16, position, pos*, matrix*, vel*) ret 0x1C
+// (Unlimiter InGameFunctions.h:270); Car::TriggerEffect calls it at 0x61FB92 with Car+0x60 / Car+0x90 for wheel effects
+// (0x61FB62) [checked]; the matrix's translation row is replaced by pos (0x615D32..0x615D67) [checked]. Unlimiter moves
+// that call to its own wrapper (custom tyre smoke per car, UnlimiterStuff.h:638), so we call whatever 0x61FB92 calls.
+using TriggerFn = void(__fastcall*)(void*, void*, int, float, int, int, const float*, const float*, const float*);
+// The particle manager 0x8357E0 and its step 0x492E10 thiscall(dt) (DoTimestep 0x60A17C..0x60A181) [checked]; the garage
+// calls the step on its own (0x4D8A3C), and particle ages are whole 1/1024 s ticks (verified-in-binary.md).
+auto ParticleStep = Fn<void(__fastcall*)(void*, void*, float)>(0x492E10);
+void* const kParticles = reinterpret_cast<void*>(0x8357E0);
+// Emulated rear wheelspin for the smoke (m/s of tread over the road). A drift's smoke comes from the spinning rear tyres;
+// the mode-3 tyres only see the sideways slide (v sin(drift), 7 m/s at 50 km/h and 30 deg: almost no smoke).
+float DriftSpin(float driftDeg) { return 10.f + 0.5f * std::fabs(driftDeg); }
+
+uint8_t* Rb(const uint8_t* car) {
+  uint8_t* mover = At<uint8_t*>(car, kMover);
+  return mover ? At<uint8_t*>(mover, 0x20) : nullptr;
+}
 bool InRace() { return Var<int>(addr::GameFlowState) == 6 && World(); }
 
 // Our list is the truth until the World dtor hook clears it (the game may null the World pointer first).
@@ -131,6 +182,13 @@ void LogChanges(RealCar& r) {
   r.mode = mode, r.drawn = drawn, r.section = section, r.reset = reset;
 }
 
+bool Drifting(const RealCar& r) { return r.driftDeg != 0 && r.kmh > 0; }
+// The front wheels' angle: Steer, or in a drift the countersteer (the wheels point back along the direction of travel,
+// plus the path's own steer), within the Steer row's limits.
+float WheelDeg(const RealCar& r) {
+  return r.driftDeg != 0 ? std::clamp(r.steerDeg - r.driftDeg, -40.f, 40.f) : r.steerDeg;
+}
+
 // Physics mode only on a loaded track section: with Car+0x5C0 = 0 the mode switch turns 1 / 3 into 4, the belt, whose
 // mover follows the AI planner (0x5F471E; research section 5).
 bool ToPhysics(RealCar& r) {
@@ -149,7 +207,7 @@ void Drive(RealCar& r) {
   // The steering always: a mode-3 car's mover draws its front wheels from the tyre state, which follows this word
   // (0x5A2C2F / 0x5A5711 write Car+0x40E from it), so SetDrive's parked-car wheel write does not reach it. [game]
   // 2026-11-08: a kept car woke into mode 3 at rest after photo mode closed, and Steer no longer turned its wheels.
-  At<int16_t>(ctrl, kSteerWord) = static_cast<int16_t>(std::lround(r.steerDeg * 65536.f / 360.f));
+  At<int16_t>(ctrl, kSteerWord) = static_cast<int16_t>(std::lround(WheelDeg(r) * 65536.f / 360.f));
   if (r.kmh <= 0 && !r.drove) {
     // Parked, woken into mode 3 by a hit: it stands in neutral (the teleport's car-state reset puts gear 1 at CS+0x3F4,
     // 0x59F971; the new mover copies it, 0x5A2B0D; request 1 leaves the gear alone, 0x5AB364) with no brake (the base
@@ -163,6 +221,11 @@ void Drive(RealCar& r) {
   const float target = r.kmh / 3.6f, v = At<float>(r.car, kSpeed), e = target - v;
   At<int>(ctrl, kGear) = -1;
   At<float>(ctrl, kHandbrake) = 0;
+  if (r.holding) {  // HoldDrift sets the speed itself; full gas, as a drifting driver
+    At<float>(ctrl, kGas) = 1.f;
+    At<float>(ctrl, kBrake) = 0;
+    return;
+  }
   if (target <= 0) {
     At<float>(ctrl, kGas) = 0;
     At<float>(ctrl, kBrake) = v > 0.3f ? 1.f : 0.f;
@@ -178,6 +241,63 @@ void Drive(RealCar& r) {
   }
 }
 
+// Before each world update: the drift's velocity and yaw rate, set on the rigid body. The body keeps its own pose (the
+// physics moved it), so the slide angle is measured from where it points now and never accumulates an error; the
+// vertical velocity and the roll / pitch rates stay the physics' own. A hit (the velocity after the step more than
+// 4 m/s off what we set; tyre forces alone move it under 1 m/s per 60 Hz step at their 4 g) ends the hold.
+void HoldDrift(RealCar& r) {
+  if (!r.holding) return;
+  uint8_t* rb = Rb(r.car);
+  if (!rb || At<int>(r.car, kMode) != kModePhysics) return;
+  const float* now = reinterpret_cast<const float*>(r.car + kVelocity);
+  const float dx = now[0] - r.setVel[0], dy = now[1] - r.setVel[1];
+  if ((r.setVel[0] != 0 || r.setVel[1] != 0) && dx * dx + dy * dy > 16.f) {
+    r.holding = false, r.driftBroken = true;
+    U2LOG("realcar %d: drift let go: velocity %.1f m/s off after a step (a hit?)", r.slot + 1, std::sqrt(dx * dx + dy * dy));
+    return;
+  }
+  const float v = r.kmh / 3.6f;
+  const float yawRate = r.wheelbase > 0.5f ? v * std::tan(r.steerDeg / 57.29578f) / r.wheelbase : 0.f;
+  const float travel = (RowsHeadingDeg(r.car) - r.driftDeg) / 57.29578f;
+  float pos[4], rows[16], vel[3], ang[3];
+  std::memcpy(pos, rb + 0x20, sizeof(float) * 3);
+  pos[3] = 1;
+  std::memcpy(rows, rb + 0x30, sizeof rows);
+  vel[0] = v * std::cos(travel), vel[1] = v * std::sin(travel), vel[2] = At<float>(rb, 0xA8);
+  ang[0] = At<float>(rb, 0xC0), ang[1] = At<float>(rb, 0xC4), ang[2] = yawRate;
+  RbSetState(rb, nullptr, pos, rows, vel, ang, 0);
+  r.setVel[0] = vel[0], r.setVel[1] = vel[1], r.setVel[2] = vel[2];
+}
+
+// After the world update: the game's tyre effects for our cars, as DoTimestep's array loop does for its own. A drifting
+// car's rear slip is raised by its wheelspin for the length of the call (the next post step writes the physics' own).
+void Effects(RealCar& r) {
+  if (At<int>(r.car, kMode) != kModePhysics || !r.car[kDrawn] || !At<void*>(r.car, kEffectsOn) ||
+      At<int>(r.car, kEffectsOff) || At<int>(r.driver, 4) == 3)
+    return;
+  float saved[4];
+  float* slip = reinterpret_cast<float*>(r.car + kSlip + 16);  // wheels 2 and 3
+  std::memcpy(saved, slip, sizeof saved);
+  if (r.holding) {
+    const float spin = DriftSpin(r.driftDeg);
+    slip[0] -= spin, slip[2] -= spin;  // longitudinal: tread faster than the road
+  }
+  TyreEffects(r.car, nullptr, 0.f);
+  const DWORD t = GetTickCount();
+  if (r.holding && t - r.lastDriftLog > 500) {
+    r.lastDriftLog = t;
+    const float* vel = reinterpret_cast<const float*>(r.car + kVelocity);
+    const float beta = WrapDegF(RowsHeadingDeg(r.car) - std::atan2(vel[1], vel[0]) * 57.29578f);
+    U2LOG("realcar %d: drift set %.1f / measured %.1f deg, speed %.0f / %.0f km/h, yaw %.1f deg/s; rear smoke %.2f %.2f "
+          "(slip %.1f %.1f m/s, ground %d %d, surface %d)",
+          r.slot + 1, r.driftDeg, beta, r.kmh, std::sqrt(vel[0] * vel[0] + vel[1] * vel[1]) * 3.6f,
+          At<float>(r.car, 0x118) * 57.29578f, At<float>(r.car, 0x3E4 + 8), At<float>(r.car, 0x3E4 + 12),
+          std::hypot(slip[0], slip[1]), std::hypot(slip[2], slip[3]), r.car[kGround + 2], r.car[kGround + 3],
+          At<int>(r.car, kSurface + 8));
+  }
+  if (r.holding) std::memcpy(slip, saved, sizeof saved);
+}
+
 // World update 0x5F0F00 thiscall(World, dt) ret 4 (0x5F0F6C), called once per world update at 0x60A032, after the
 // array loop's section (0x5F6CD0) and collider (0x5FBBE0) calls and before the bodies step; the same section call
 // follows it (0x60A040..0x60A053) [checked]. Our cars are not in the array, so their two calls are made here.
@@ -190,7 +310,7 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
     for (RealCar& r : g_cars) {
       CarSection(r.car, nullptr);
       CarCollider(r.car, nullptr, dt);
-      if (!r.retired) Drive(r);
+      if (!r.retired) Drive(r), HoldDrift(r);
     }
   oWorldUpdate(world, edx, dt);
   if (ours)
@@ -198,6 +318,8 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
       CarSection(r.car, nullptr);
       if (r.retired) continue;
       if (At<int>(r.car, kMode) != kModePhysics) ApplyDrawOrigin(r);  // a snap may have run (section change)
+      Effects(r);
+      if (r.holding) r.trailMade = true;  // the world made its real smoke: no made-up trail on top
       LogChanges(r);
     }
 }
@@ -275,7 +397,7 @@ float WrapDegF(float d) {
 // 120 deg/s ([0x78AF80], 0x5A2B71..0x5A2C2F) [checked], so a 30 deg steer took 0.25 s to show again, longer than most
 // exposures. Writing both puts the slew at its target; the mover takes the word each update (0x5AAF55).
 void ShowSteer(RealCar& r) {
-  const int w = static_cast<int>(std::lround(r.steerDeg * 65536.f / 360.f));
+  const int w = static_cast<int>(std::lround(WheelDeg(r) * 65536.f / 360.f));
   if (uint8_t* ctrl = At<uint8_t*>(r.car, kCtrl)) At<int16_t>(ctrl, kSteerWord) = static_cast<int16_t>(w);
   At<uint16_t>(r.car, kSteerAngle) = static_cast<uint16_t>(w & 0xFFFF);
   for (int i = 0; i < 2; ++i) BuildWheel(r.car + 0x40, nullptr, i);
@@ -335,8 +457,8 @@ uint8_t* Create(const void* ride, int skin, const Vec3& origin, float headingDeg
     if (old.heldHandle) Loader_Unload(kLoader, nullptr, old.heldHandle);
     old.heldHandle = 0;
     old.retired = false;
-    old.kmh = old.steerDeg = 0;
-    old.drove = false;
+    old.kmh = old.steerDeg = old.driftDeg = 0;
+    old.drove = old.holding = old.driftBroken = old.trailMade = false;
     old.mode = old.drawn = old.section = old.reset = -1;
     old.car[kDrawn] = 1;
     if (uint8_t* body = At<uint8_t*>(old.car, kBody)) BodyOn(body, nullptr, 1);
@@ -403,8 +525,8 @@ void Retire(uint8_t* car, int loaderHandle) {
   ForgetSkids(r->car);  // its marks are drawn in every view from now on (the car is hidden)
   Deactivate(r->car, nullptr);
   r->retired = true;
-  r->kmh = r->steerDeg = 0;
-  r->drove = false;
+  r->kmh = r->steerDeg = r->driftDeg = 0;
+  r->drove = r->holding = r->driftBroken = r->trailMade = false;
   r->heldHandle = loaderHandle;
   U2LOG("realcar %d: removed (kept deactivated until reused or the race ends)", r->slot + 1);
 }
@@ -416,7 +538,7 @@ void Place(uint8_t* car, const Vec3& origin, float headingDeg) {
   RealCar* r = Find(car);
   if (!r) return;
   PlaceExact(*r, origin, headingDeg, 0.f);
-  r->drove = false;
+  r->drove = r->holding = r->trailMade = false;
 }
 
 void Turn(uint8_t* car, float headingDeg) {
@@ -430,19 +552,24 @@ void Turn(uint8_t* car, float headingDeg) {
   const float* d = r->cg;
   const Vec3 origin{c[0] - (d[0] * std::cos(a) - d[1] * std::sin(a)), c[1] - (d[0] * std::sin(a) + d[1] * std::cos(a)), o[2]};
   PlaceExact(*r, origin, headingDeg, 0.f);
-  r->drove = false;
+  r->drove = r->holding = r->trailMade = false;
 }
 
 void SetShown(uint8_t* car, bool shown) {
   if (RealCar* r = Find(car)) r->car[kDrawn] = shown ? 1 : 0;
 }
 
-void SetDrive(uint8_t* car, float kmh, float steerDeg) {
+void SetDrive(uint8_t* car, float kmh, float steerDeg, float driftDeg, float wheelbase) {
   RealCar* r = Find(car);
   if (!r) return;
+  r->wheelbase = wheelbase;
+  if (kmh != r->kmh) r->trailMade = false;
   r->kmh = kmh;
-  if (steerDeg == r->steerDeg) return;
+  if (kmh <= 0 || driftDeg == 0) r->holding = false;
+  if (steerDeg == r->steerDeg && driftDeg == r->driftDeg) return;
+  r->trailMade = false;
   r->steerDeg = steerDeg;
+  r->driftDeg = driftDeg;
   ShowSteer(*r);  // at once, parked or not (user 2026-11-08: the wheels did not turn with Steer)
 }
 
@@ -470,8 +597,79 @@ void Kick() {
     const float* o = reinterpret_cast<const float*>(r.car + kPos);
     PlaceExact(r, {o[0], o[1], o[2]}, RowsHeadingDeg(r.car), r.kmh / 3.6f);
     r.drove = true;
-    U2LOG("realcar %d: started at %.0f km/h, steer %.1f deg", r.slot + 1, r.kmh, r.steerDeg);
+    r.holding = Drifting(r);
+    r.driftBroken = false;
+    r.setVel[0] = r.setVel[1] = r.setVel[2] = 0;
+    // Full smoke from the start: the skid timers past the game's 4 s ramp (they reset when a wheel stops sliding).
+    if (r.holding)
+      for (int i = 0; i < 4; ++i) At<float>(r.car, kSkidTimer + 4 * i) = 4.f;
+    U2LOG("realcar %d: started at %.0f km/h, steer %.1f deg, drift %.1f deg", r.slot + 1, r.kmh, r.steerDeg, r.driftDeg);
   }
+}
+
+bool PreRoll() {
+  if (!g_world || World() != g_world || !InRace()) return false;
+  std::vector<RealCar*> todo;
+  for (RealCar& r : g_cars)
+    if (!r.retired && !r.trailMade && r.car[kDrawn] && Drifting(r) && At<void*>(r.car, kCri)) todo.push_back(&r);
+  if (todo.empty()) return false;
+  // The call 0x61FB92 makes (rel32), so a mod's wrapper there (Unlimiter) also sees ours.
+  const auto at = reinterpret_cast<const uint8_t*>(0x61FB92);
+  if (at[0] != 0xE8) {
+    for (RealCar* r : todo) r->trailMade = true;
+    U2LOG("realcar: no drift trail: 0x61FB92 is not a call (another mod?)");
+    return false;
+  }
+  const auto trigger = reinterpret_cast<TriggerFn>(0x61FB97 + *reinterpret_cast<const int32_t*>(at + 1));
+  // Two seconds of the car's past along its drift: the path runs at heading - drift and turns at the yaw rate Steer
+  // gives; the body keeps its angle to it. Emitted every 1/64 s (16 particle ticks), the particles stepped after each.
+  constexpr float kTrailSec = 2.f, kDt = 1.f / 64;
+  const int steps = static_cast<int>(kTrailSec / kDt);
+  for (int k = steps; k >= 1; --k) {
+    const float tau = k * kDt;
+    for (RealCar* r : todo) {
+      const float v = r->kmh / 3.6f;
+      const float w = r->wheelbase > 0.5f ? v * std::tan(r->steerDeg / 57.29578f) / r->wheelbase : 0.f;
+      const float body = RowsHeadingDeg(r->car) / 57.29578f, beta = r->driftDeg / 57.29578f;
+      const float th0 = body - beta, turn = -w * tau;  // travel heading now; the turn back to tau seconds ago
+      // Centre of gravity tau seconds back along the arc (composite_math Arc with t = -tau).
+      const float* c = reinterpret_cast<const float*>(r->car + kCentre);
+      float px, py;
+      if (std::fabs(w) < 1e-4f) {
+        px = c[0] - v * tau * std::cos(th0), py = c[1] - v * tau * std::sin(th0);
+      } else {
+        const float R = v / w;
+        px = c[0] + R * (std::sin(th0 + turn) - std::sin(th0));
+        py = c[1] - R * (std::cos(th0 + turn) - std::cos(th0));
+      }
+      const float pos[3] = {px, py, c[2]};
+      // The body turned back by the same angle about the vertical.
+      float m[16];
+      std::memcpy(m, r->car + kRows, sizeof m);
+      const float cs = std::cos(turn), sn = std::sin(turn);
+      for (int row = 0; row < 3; ++row) {
+        const float x = m[row * 4], y = m[row * 4 + 1];
+        m[row * 4] = x * cs - y * sn, m[row * 4 + 1] = x * sn + y * cs;
+      }
+      const float vel[3] = {v * std::cos(th0 + turn), v * std::sin(th0 + turn), 0};
+      // The smoke the game makes for this slide at a full ramp: rear slip from the sideways slide and the spin.
+      for (int i = 2; i < 4; ++i) {
+        int terrain = At<int>(r->car, kSurface + 4 * i);
+        if (terrain <= 0 || terrain > 0x1C) terrain = kRoad;  // a parked car's wheels were never read
+        const float* t = reinterpret_cast<const float*>(kTerrainTable + kTerrainStride * terrain);
+        const float lo = t[0x60 / 4], hi = t[0x64 / 4];
+        const float slide = std::hypot(DriftSpin(r->driftDeg), v * std::sin(beta));
+        const float power = hi > lo ? std::clamp((slide - lo) / (hi - lo), 0.f, 1.f) : 0.f;
+        if (power > 0) trigger(At<void*>(r->car, kCri), nullptr, 3, power, terrain, 5 + i, pos, m, vel);
+      }
+    }
+    ParticleStep(kParticles, nullptr, kDt);
+  }
+  for (RealCar* r : todo) {
+    r->trailMade = true;
+    U2LOG("realcar %d: drift trail made (%.1f s, drift %.0f deg, %.0f km/h)", r->slot + 1, kTrailSec, r->driftDeg, r->kmh);
+  }
+  return true;
 }
 
 bool Pose(const uint8_t* car, Vec3* pos, Vec3 rows[3]) {

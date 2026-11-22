@@ -32,6 +32,9 @@ struct Car {
   float headingDeg = 0; // 0 = +x, towards +y
   float speedKmh = 80;
   float steerDeg = 0;   // front wheels, + = left
+  // Drift (user 2026-11-22): the body turned this far from its direction of travel, + = nose left; 0 = off. headingDeg
+  // stays the body's heading, so the path runs along headingDeg - driftDeg, curved by steerDeg. Real cars only.
+  float driftDeg = 0;
   float spin0[4] = {};  // the wheels' spin angles at t = 0 (radians)
   Spawn* spawn = nullptr;
   std::string name;     // a spawned car's model name

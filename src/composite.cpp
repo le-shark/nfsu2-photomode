@@ -1190,7 +1190,7 @@ void Tick() {
     if (sp.state == SpawnState::Ready && sp.wantReal && !HasReal(c)) Realize(c);
     if (HasReal(c)) {
       realcar::SetShown(sp.real, !c.ghost);
-      realcar::SetDrive(sp.real, c.speedKmh, c.steerDeg);
+      realcar::SetDrive(sp.real, c.speedKmh, c.steerDeg, c.driftDeg, sp.wheels.wheelbase);
     }
     if (sp.state == SpawnState::Waiting) StartLoad(c);
     else if (sp.state == SpawnState::Loading) {
@@ -1457,7 +1457,8 @@ void ParkAll() {
   for (Car& c : s.cars) {
     if (!HasReal(c)) continue;
     realcar::SetShown(c.spawn->real, true);
-    realcar::SetDrive(c.spawn->real, 0, c.steerDeg);  // no pedals until photo mode sets its speed again
+    realcar::SetDrive(c.spawn->real, 0, c.steerDeg, c.driftDeg, c.spawn->wheels.wheelbase);  // no pedals until photo
+    // mode sets its speed again
     realcar::Turn(c.spawn->real, realcar::HeadingDeg(c.spawn->real));  // at rest where it is
     SyncFromReal(c);
   }

@@ -31,7 +31,14 @@ void Place(uint8_t* car, const Vec3& origin, float headingDeg);
 void Turn(uint8_t* car, float headingDeg);
 void SetShown(uint8_t* car, bool shown);
 // What its driver holds while the world runs: speed (0 = parked, brake held) and the front wheels' angle (+ = left).
-void SetDrive(uint8_t* car, float kmh, float steerDeg);
+// driftDeg (user 2026-11-22): the body's angle to its direction of travel (+ = nose left, 0 = no drift); with a speed
+// the car slides at that angle along a path curved by Steer (wheelbase in metres), the front wheels countersteer and
+// the rear tyres smoke.
+void SetDrive(uint8_t* car, float kmh, float steerDeg, float driftDeg, float wheelbase);
+// The world is frozen (photo mode open): a drifting car whose smoke trail is not in the scene yet gets one, two seconds
+// of the game's own tyre smoke emitted along its past path and aged with the particle step (which ages every particle
+// in the scene by the same two seconds; user 2026-11-22: accepted). True when a trail was made.
+bool PreRoll();
 // The world is about to run (Drive, an exposure with a shutter): every car with a speed starts at it, from where it is;
 // a moving car set to speed 0 stops there at once.
 void Kick();
