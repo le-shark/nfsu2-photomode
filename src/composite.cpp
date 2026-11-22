@@ -173,9 +173,9 @@ std::vector<Model> g_modelCache;  // ModelName's copy of ListModels
 // Loading a pack again mid-race crashed ([game] 2026-11-06: GEOMETRY_VOLK.BIN, which a race car used; a draw read a
 // freed texture at 0x5CEB38). The game never loads these while a race draws, so we never do either. At state 5 we
 // skip the keep and the unload for the packs the player's cars need (the 11 shared ones and each profile car's rim
-// brand), so they stay loaded exactly as in the FE and a spawned car finds every part. Our extra reference is dropped
-// right after the next load's own mode-1 pass (FE or race state 4), which has taken its own reference first, so the
-// refcount ends as the game would have it.
+// brand), so they stay loaded exactly as in the FE and a spawned car finds every part. The next load (FE or race state
+// 4) releases them right before its own mode-1 pass, with the game's keep then unload (PackWalkDetour), so memory ends
+// as the game would have it.
 // A rim's brand: its BRAND_NAME attribute, 0x61B500 thiscall(part; bStringHash("BRAND_NAME"), 0) ret 8 (Unlimiter
 // ChooseRimBrand.h), equals bStringHash 0x43DB50 of a brand part's name. The race walks the brand parts with 0x61B670
 // thiscall(0x8A2B68; 0xA6E1B733, 0x43, 0, prev, -1) ret 0x14 and names each file after 0x610000 (CarPart_GetName) of
@@ -297,12 +297,18 @@ int TotalFree() {
 
 void __cdecl PackWalkDetour(int mode) {
   if (mode == 1 && !g_held.empty()) {
-    // A new load (FE or race state 4) starts and the old race's cars are gone, so the game's own count for these packs
-    // is 0 here: dropping our reference now leaves memory exactly as the game would have it, and measures what holding
-    // them cost (the pass below loads them again, as it always does).
+    // A new load (FE or race state 4) starts. We release each held pack the way the game releases its packs: keep first,
+    // then unload (state 5 0x57F733 / 0x57F7BF, and the FE's own release 0x581A20: 0x48DAE0 on every pack at 0x581A55,
+    // then 0x4941F0 at 0x581AE7) [checked]. The keep is required: the car loader's records outlive the load (the
+    // player's car among them), and at refcount 0 the unload 0x493560 calls 0x48D370, which sets every loaded entry's
+    // count to 1 and unloads it (0x48D398..0x48D3AB) whoever still uses it [checked]. Without the keep (photo mode
+    // 2.0.0-beta / beta2), leaving free roam for an event or the FE freed the player's spoiler, exhaust and rim solids
+    // under the cached car (tester reports 2026-11-17..20: parts vanish after entering or leaving an event, back after
+    // the garage). Kept chunks go to Hibernating and the pass below merges them back, as after any vanilla load.
     int total = 0;
     for (const std::string& n : g_held) {
       const int before = TotalFree();
+      oKeep(n.c_str());
       oUnload(n.c_str(), 0, 0);
       const int freed = TotalFree() - before;
       total += freed;
