@@ -1345,7 +1345,7 @@ void StartCapture() {
       U2LOG("capture: no screen-size target; photo with in-game FSAA (top row / left column)");
     }
   }
-  if (realcar::PreRoll()) RestartPreview();  // a drift trail still owed (photo taken from a car's screen)
+  if (realcar::PreRoll(true)) RestartPreview();  // a drift trail still owed (changed in the last 0.5 s)
   composite::SetArrow(nullptr);              // the travel arrow never in a photo (it was set for this frame)
   std::string err;
   if (!g->capture.Start(Device(), p, &err)) {
@@ -2457,12 +2457,10 @@ void Tick() {
   }
   if (!InGarage()) {
     composite::Tick();  // spawned cars' loads
-    // Drifting Composition cars get their smoke trail in the frozen scene (realcar.h) once the car's screen is left (user
-    // 2026-11-22: no smoke changes while adjusting the car); the preview starts again with it. A photo taken from the
-    // car's screen makes it at its start (StartCapture).
-    if (g->state == State::Active && !g->driving && g->menuScreen != MenuScreen::Move && !g->placing &&
-        realcar::PreRoll())
-      RestartPreview();
+    // Drifting Composition cars get their smoke trail in the frozen scene (realcar.h), on the car's screen too, 0.5 s after
+    // the last change (user 2026-11-22: see what the car's smoke is like while adjusting it; the replay no longer touches
+    // other smoke); the preview starts again with it.
+    if (g->state == State::Active && !g->driving && !g->placing && realcar::PreRoll()) RestartPreview();
     DropFailedCars();
   }
   composite::SetDrawState(g->state != State::Off && !InGarage(), g->compositeT);

@@ -108,6 +108,7 @@ struct RealCar {
   // left to its own physics until the next start. trailMade: its smoke trail exists in the frozen scene (PreRoll).
   float driftDeg = 0, wheelbase = 2.6f;
   bool holding = false, driftBroken = false, trailMade = false;
+  DWORD changedAt = 0;  // the last change of its pose or settings: the trail waits 0.5 s after it (PreRoll)
   float setVel[3] = {};
   int holdCount = 0;
   float fxCarry = 0;  // world time since its last tyre-effect pass (Effects at the game's frame rate)
@@ -585,6 +586,7 @@ void Place(uint8_t* car, const Vec3& origin, float headingDeg) {
   if (!r) return;
   PlaceExact(*r, origin, headingDeg, 0.f);
   r->drove = r->holding = r->trailMade = false;
+  r->changedAt = GetTickCount();
 }
 
 void Turn(uint8_t* car, float headingDeg) {
@@ -599,6 +601,7 @@ void Turn(uint8_t* car, float headingDeg) {
   const Vec3 origin{c[0] - (d[0] * std::cos(a) - d[1] * std::sin(a)), c[1] - (d[0] * std::sin(a) + d[1] * std::cos(a)), o[2]};
   PlaceExact(*r, origin, headingDeg, 0.f);
   r->drove = r->holding = r->trailMade = false;
+  r->changedAt = GetTickCount();
 }
 
 void SetShown(uint8_t* car, bool shown) {
@@ -609,11 +612,12 @@ void SetDrive(uint8_t* car, float kmh, float steerDeg, float driftDeg, float whe
   RealCar* r = Find(car);
   if (!r) return;
   r->wheelbase = wheelbase;
-  if (kmh != r->kmh) r->trailMade = false;
+  if (kmh != r->kmh) r->trailMade = false, r->changedAt = GetTickCount();
   r->kmh = kmh;
   if (kmh <= 0 || driftDeg == 0) r->holding = false;
   if (steerDeg == r->steerDeg && driftDeg == r->driftDeg) return;
   r->trailMade = false;
+  r->changedAt = GetTickCount();
   r->steerDeg = steerDeg;
   r->driftDeg = driftDeg;
   ShowSteer(*r);  // at once, parked or not (user 2026-11-08: the wheels did not turn with Steer)
@@ -654,11 +658,14 @@ void Kick() {
   }
 }
 
-bool PreRoll() {
+bool PreRoll(bool now) {
   if (!g_world || World() != g_world || !InRace()) return false;
   std::vector<RealCar*> todo;
+  const DWORD tick = GetTickCount();
   for (RealCar& r : g_cars)
-    if (!r.retired && !r.trailMade && r.car[kDrawn] && Drifting(r) && At<void*>(r.car, kCri)) todo.push_back(&r);
+    if (!r.retired && !r.trailMade && r.car[kDrawn] && Drifting(r) && At<void*>(r.car, kCri) &&
+        (now || tick - r.changedAt >= 500))
+      todo.push_back(&r);
   if (todo.empty()) return false;
   // The call 0x61FB92 makes (rel32), so a mod's wrapper there (Unlimiter) also sees ours.
   const auto at = reinterpret_cast<const uint8_t*>(0x61FB92);

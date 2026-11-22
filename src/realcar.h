@@ -38,7 +38,9 @@ void SetDrive(uint8_t* car, float kmh, float steerDeg, float driftDeg, float whe
 // The world is frozen (photo mode open): a drifting car whose smoke trail is not in the scene yet gets one, the game's
 // own: its last ~4 s (the smoke's life) of tyre smoke replayed along its path and aged with the particle step, while
 // every other smoke group in the scene is set aside so it stays as it is (user 2026-11-22). True when a trail was made.
-bool PreRoll();
+// Live on the car's screen (user 2026-11-22: to see what the car's smoke is like while adjusting it): made 0.5 s after
+// the last change of the car, or at once with now (a photo starts).
+bool PreRoll(bool now = false);
 // The world is about to run (Drive, an exposure with a shutter): every car with a speed starts at it, from where it is;
 // a moving car set to speed 0 stops there at once.
 void Kick();
