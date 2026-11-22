@@ -264,15 +264,26 @@ void Drive(RealCar& r) {
 //   are never written: they stay the springs' and tyres' own.
 // A hit (the velocity after the step more than 4 m/s off what we set; tyre forces alone move it under 1 m/s per 60 Hz
 // step at their 4 g) ends the hold.
-// A drifting car goes round a corner on its own, towards the side its nose points (Drift Left turns left), as tight as
-// a drift at about 0.9 g: radius v^2 / 8.8 m/s^2, 63 m at 85 km/h, 8 m at 30 km/h, turning at most 60 deg/s (user
-// 2026-11-22: a straight slide is no drift, and its smoke made two straight lines). Steer only turns the wheels in a
-// drift. Without Drift the car turns at the bicycle-model rate from Steer.
+// A drifting car goes round a corner on its own, towards the side its nose points (Drift Left turns left; user
+// 2026-11-22: a straight slide is no drift). How tight, from the game's own player physics (research 2026-11-22,
+// docs/research/2026-11-22-composition-drift.md "Drift curve"): in a power drift the rear tyres are in the slide branch
+// of the tyre law 0x5A8280 (0x5A855A: |F| = mu_slide x N along the slip), so a steady drift's sideways acceleration is
+// about 0.93 x mu_slide x g whatever the angle and speed (a full steady-state solve over 10..35 deg and 60..150 km/h stays
+// within about 5 % of it). mu_slide is the car's own: rear slide grip at [Car+0x20] + 0x100 (dyno build: Eclipse 1.56,
+// 350Z 1.585, 206 1.20, so about 30 deg/s at 100 km/h for the Eclipse, 23 for the 206). Steer only turns the wheels in a
+// drift (in the game the countersteer follows from speed and angle). Without Drift the car turns at the bicycle-model
+// rate from Steer.
+float SlideGrip(const RealCar& r) {
+  const uint8_t* phys = At<uint8_t*>(r.car, 0x20);
+  const float mu = phys ? At<float>(phys, 0x100) : 0.f;
+  return mu > 0.5f && mu < 3.f ? mu : 1.5f;  // outside the dumped range: a typical car's
+}
 float YawRateOf(const RealCar& r) {
   const float v = r.kmh / 3.6f;
   if (r.driftDeg != 0) {
-    constexpr float kLateral = 8.8f, kMaxYaw = 60.f / 57.29578f;
-    return std::copysign(std::min(kLateral / std::max(v, 1.f), kMaxYaw), r.driftDeg);
+    const float lateral = 0.93f * SlideGrip(r) * 9.81f;
+    constexpr float kMaxYaw = 90.f / 57.29578f;  // only binds below about 30 km/h (the game has no cap)
+    return std::copysign(std::min(lateral / std::max(v, 1.f), kMaxYaw), r.driftDeg);
   }
   return r.wheelbase > 0.5f ? v * std::tan(r.steerDeg / 57.29578f) / r.wheelbase : 0.f;
 }
@@ -660,7 +671,8 @@ void Kick() {
     // Sliding for kDriftSeconds already: the skid timers there (they reset when a wheel stops sliding).
     if (r.holding)
       for (int i = 0; i < 4; ++i) At<float>(r.car, kSkidTimer + 4 * i) = kDriftSeconds;
-    U2LOG("realcar %d: started at %.0f km/h, steer %.1f deg, drift %.1f deg", r.slot + 1, r.kmh, r.steerDeg, r.driftDeg);
+    U2LOG("realcar %d: started at %.0f km/h, steer %.1f deg, drift %.1f deg (slide grip %.2f, turning %.1f deg/s)",
+          r.slot + 1, r.kmh, r.steerDeg, r.driftDeg, SlideGrip(r), YawRateOf(r) * 57.29578f);
   }
 }
 
