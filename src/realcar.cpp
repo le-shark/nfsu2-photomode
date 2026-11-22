@@ -158,9 +158,15 @@ auto ParticleStep = Fn<void(__fastcall*)(void*, void*, float)>(0x492E10);
 void* const kParticles = reinterpret_cast<void*>(0x8357E0);
 // Emulated rear wheelspin for the smoke (m/s of tread over the road). A drift's smoke comes from the spinning rear tyres;
 // the mode-3 tyres only see the sideways slide (v sin(drift), 7 m/s at 50 km/h and 30 deg: almost no smoke). In
-// proportion to the angle ([game] 2026-11-22, user: 5 degrees gave "this huge trail" with 10 m/s + 0.5 per degree): with
-// the road's 5..40 m/s smoke range, 5 deg about nothing, 15 deg light, 30 deg half, 45 deg and more full.
-float DriftSpin(float driftDeg) { return 0.8f * std::fabs(driftDeg); }
+// The game drops one particle per call whatever the power in (0, 1) (verified-in-binary.md "Tyre smoke, end to end"), so
+// the amount of smoke is on / off by the road's 5 m/s threshold; any drift smokes ([game] 2026-11-22, user: "no smoke on
+// 5 deg" with 0.8 m/s per degree).
+float DriftSpin(float driftDeg) { return 6.f + 0.8f * std::fabs(driftDeg); }
+// How long a drifting car has been sliding when it is shown (user 2026-11-22: "our code emulates only a car that is in
+// perpetual drift for 4 seconds, not one that maybe has just started drifting"; chose a fixed 1 s, no row).
+constexpr float kDriftSeconds = 1.f;
+// The game's smoke ramp on a wheel's skid time (0x5F58A8..0x5F5904): nothing under 0.15 s, then a growing share.
+float SkidRamp(float t) { return t < 0.15f ? 0.f : t < 0.7f ? 0.25f : t < 2.f ? 0.5f : t < 4.f ? 0.75f : 1.f; }
 
 uint8_t* Rb(const uint8_t* car) {
   uint8_t* mover = At<uint8_t*>(car, kMover);
@@ -651,9 +657,9 @@ void Kick() {
     r.driftBroken = false;
     r.setVel[0] = r.setVel[1] = r.setVel[2] = 0;
     r.holdCount = 0;
-    // Full smoke from the start: the skid timers past the game's 4 s ramp (they reset when a wheel stops sliding).
+    // Sliding for kDriftSeconds already: the skid timers there (they reset when a wheel stops sliding).
     if (r.holding)
-      for (int i = 0; i < 4; ++i) At<float>(r.car, kSkidTimer + 4 * i) = 4.f;
+      for (int i = 0; i < 4; ++i) At<float>(r.car, kSkidTimer + 4 * i) = kDriftSeconds;
     U2LOG("realcar %d: started at %.0f km/h, steer %.1f deg, drift %.1f deg", r.slot + 1, r.kmh, r.steerDeg, r.driftDeg);
   }
 }
@@ -739,11 +745,16 @@ bool PreRoll(bool now) {
   std::vector<uint8_t*> asideGroups, asideEmitters;
   takeOff(groups, &asideGroups, [&](uint8_t* g) { return ours(At<const uint8_t*>(g, 0x10)); });
   takeOff(emitters, &asideEmitters, [](uint8_t*) { return false; });
+  // The replay runs the smoke's whole life (so the car's old trail dies of age), but the car slid only for the last
+  // kDriftSeconds: smoke is dropped only then, thickening with the game's ramp from the start of the slide.
   constexpr float kDt = 1.f / 60;
   const int steps = static_cast<int>(trail / kDt);
   for (int k = steps; k >= 1; --k) {
     const float tau = k * kDt;
+    const float slidSoFar = kDriftSeconds - tau;  // how long it had been sliding at that moment
+    const float ramp = slidSoFar < 0 ? 0.f : SkidRamp(slidSoFar);
     for (RealCar* r : todo) {
+      if (ramp <= 0) break;
       const float v = r->kmh / 3.6f;
       const float w = YawRateOf(*r);  // 0: a drift slides straight
       const float body = RowsHeadingDeg(r->car) / 57.29578f, beta = r->driftDeg / 57.29578f;
@@ -773,7 +784,7 @@ bool PreRoll(bool now) {
         const float* t = reinterpret_cast<const float*>(kTerrainTable + kTerrainStride * terrain);
         const float lo = t[0x60 / 4], hi = t[0x64 / 4];
         const float slide = std::hypot(DriftSpin(r->driftDeg), v * std::sin(beta));
-        const float power = hi > lo ? std::clamp((slide - lo) / (hi - lo), 0.f, 1.f) : 0.f;
+        const float power = hi > lo ? std::clamp((slide - lo) / (hi - lo), 0.f, 1.f) * ramp : 0.f;
         if (power <= 0) continue;
         const float vel[3] = {-50.f * power * m[0], -50.f * power * m[1], -50.f * power * m[2]};
         trigger(At<void*>(r->car, kCri), nullptr, 3, power, terrain, 5 + i, pos, m, vel);
@@ -785,9 +796,10 @@ bool PreRoll(bool now) {
   putBack(emitters, asideEmitters);
   for (RealCar* r : todo) {
     r->trailMade = true;
-    U2LOG("realcar %d: drift trail made (%.1f s, %.0f m, drift %.0f deg, %.0f km/h); %zu other smoke groups and %zu "
-          "emitters set aside meanwhile",
-          r->slot + 1, trail, trail * r->kmh / 3.6f, r->driftDeg, r->kmh, asideGroups.size(), asideEmitters.size());
+    U2LOG("realcar %d: drift trail made (sliding %.1f s, %.0f m; smoke life %.1f s; drift %.0f deg, %.0f km/h); %zu other "
+          "smoke groups and %zu emitters set aside meanwhile",
+          r->slot + 1, kDriftSeconds, kDriftSeconds * r->kmh / 3.6f, trail, r->driftDeg, r->kmh, asideGroups.size(),
+          asideEmitters.size());
   }
   return true;
 }
