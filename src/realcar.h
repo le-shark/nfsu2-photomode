@@ -35,9 +35,9 @@ void SetShown(uint8_t* car, bool shown);
 // the car slides straight at that angle, Steer only turns its front wheels (user 2026-11-22), and the rear tyres smoke
 // (wheelbase in metres, for Steer's curve without Drift).
 void SetDrive(uint8_t* car, float kmh, float steerDeg, float driftDeg, float wheelbase);
-// The world is frozen (photo mode open): a drifting car whose smoke trail is not in the scene yet gets one, the last
-// 0.3 s / 5 m of the game's own tyre smoke emitted along its past path and aged with the particle step (which ages every particle
-// in the scene by that time; user 2026-11-22: accepted). True when a trail was made.
+// The world is frozen (photo mode open): a drifting car whose smoke trail is not in the scene yet gets one, the game's
+// own: its last ~4 s (the smoke's life) of tyre smoke replayed along its path and aged with the particle step, while
+// every other smoke group in the scene is set aside so it stays as it is (user 2026-11-22). True when a trail was made.
 bool PreRoll();
 // The world is about to run (Drive, an exposure with a shutter): every car with a speed starts at it, from where it is;
 // a moving car set to speed 0 stops there at once.

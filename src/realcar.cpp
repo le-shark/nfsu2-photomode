@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 
 #include "skinslots.h"
 #include <vector>
@@ -354,7 +355,9 @@ void __fastcall WorldUpdateDetour(void* world, void* edx, float dt) {
       // smoke ("it still changes when I press the shutter"). So at most once per 1/60 s of world time, as in play.
       r.fxCarry += dt;
       if (r.fxCarry >= 1.f / 60) {
-        r.fxCarry = 0;
+        // Keep the remainder (investigation 2026-11-22: zeroing it fired every other update whenever the frame was
+        // shorter than 1/60 s, half the game's rate); one call per update at most, as the game.
+        r.fxCarry = std::min(r.fxCarry - 1.f / 60, 1.f / 60);
         Effects(r);
       }
       if (r.holding) r.trailMade = true;  // the world made its real smoke: no made-up trail on top
@@ -660,20 +663,75 @@ bool PreRoll() {
     return false;
   }
   const auto trigger = reinterpret_cast<TriggerFn>(0x61FB97 + *reinterpret_cast<const int32_t*>(at + 1));
-  // The car's last moments along its drift: the path runs at heading - drift; the body keeps its angle to it. Emitted
-  // every 1/64 s (16 particle ticks), the particles stepped after each. How much: the smoke the game's own drifting car
-  // shows ([game] 2026-11-22, user's shot: the player's car beside ours has its smoke bunched at the rear tyres, while
-  // our 1 s at 88 km/h made two thin lines 24 m long, "like back to the future"; the game's smoke puffs are small while
-  // fresh). So at most 0.3 s and at most 5 m of road (0.2 s at 88 km/h).
-  constexpr float kDt = 1.f / 64;
-  auto trailSec = [](const RealCar* r) { return std::min(0.3f, 5.f / std::max(r->kmh / 3.6f, 1.f)); };
-  float longest = 0;
-  for (RealCar* r : todo) longest = std::max(longest, trailSec(r));
-  const int steps = std::max(1, static_cast<int>(longest / kDt));
+  // The game's own trail, replayed (investigation 2026-11-22, verified-in-binary.md "Tyre smoke, end to end"): a
+  // drifting car's pass 0x5F5730 runs once per frame and drops one particle per sliding wheel per call (XETT_ROAD_SK,
+  // rate 1); each lives 2.8..4 s where it was dropped, small at first and swelling to a 3..7 m cloud as it ages, so the
+  // trail is the car's last ~4 s of road ([game] 2026-11-22: 1 s gave two thin lines, 0.2 s nothing, while the
+  // player's car beside ours trailed long thick clouds). So: the emitter's life back, oldest pose first, one call per
+  // rear wheel per 1/60 s with the game's own kick for a spinning wheel (vel = -50 x power along the car's forward
+  // row, 0x5F5990..0x5F59E1), the particle step 0x492E10 after each.
+  // Other smoke stays as it is (user 2026-11-22, option B): for the length of the replay every particle group not owned
+  // by a car of ours, and every continuous emitter, is taken off the manager's lists, so the step ages only ours, then
+  // put back. Groups: list head 0x8357E0 (+0 first, +4 last; node +0 next, +4 prev, +0x10 owner Car), walked by the step
+  // at 0x492F71..0x492F84 and appended to at 0x492020..0x49203E; continuous emitters: list head 0x8357E8, stepped at
+  // 0x492E3C..0x492E8C [checked]. A new particle goes to the emitter's cached group only when that group's emitter and
+  // owner match (0x491FC2..0x491FD8), else to a new group on the (now short) list [checked], so none lands in a group
+  // that was set aside. Our cars' old trail groups stay on the list and die of age in the replay.
+  uint8_t* const groups = static_cast<uint8_t*>(kParticles);
+  uint8_t* const emitters = groups + 8;
+  auto ours = [&](const uint8_t* car) {
+    for (RealCar* r : todo)
+      if (r->car == car) return true;
+    return false;
+  };
+  auto takeOff = [](uint8_t* head, std::vector<uint8_t*>* out, const std::function<bool(uint8_t*)>& keep) {
+    int n = 0;
+    for (uint8_t* node = At<uint8_t*>(head, 0); node && node != head && n < 100000; ++n) {
+      uint8_t* next = At<uint8_t*>(node, 0);
+      if (!keep(node)) {
+        uint8_t* prev = At<uint8_t*>(node, 4);
+        At<uint8_t*>(prev, 0) = next;
+        At<uint8_t*>(next, 4) = prev;
+        out->push_back(node);
+      }
+      node = next;
+    }
+  };
+  auto putBack = [](uint8_t* head, const std::vector<uint8_t*>& nodes) {  // at the front, in their old order
+    for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+      uint8_t* node = *it;
+      uint8_t* first = At<uint8_t*>(head, 0);
+      At<uint8_t*>(node, 0) = first;
+      At<uint8_t*>(node, 4) = head;
+      At<uint8_t*>(first, 4) = node;
+      At<uint8_t*>(head, 0) = node;
+    }
+  };
+  // The trail's length: the smoke's own life (emitter data +0x3C, 4 s for XETT_ROAD_SK) for the road under the car.
+  auto lifeOf = [](int terrain) {
+    float life = 4.f;
+    if (auto* table = Var<uint8_t*>(0x883E68)) {
+      uint8_t* list = table + (3 * 0x1D + terrain) * 8 - 0xE8;  // 0x615D13..0x615D2B [checked]
+      uint8_t* em = At<uint8_t*>(list, 0);
+      if (em && em != list)
+        if (uint8_t* data = At<uint8_t*>(em, 0x1C)) life = At<float>(data, 0x3C);
+    }
+    return std::clamp(life, 0.5f, 6.f);
+  };
+  auto terrainOf = [](const RealCar* r, int i) {
+    const int terrain = At<int>(r->car, kSurface + 4 * i);
+    return terrain <= 0 || terrain > 0x1C ? kRoad : terrain;  // a parked car's wheels were never read
+  };
+  float trail = 0;
+  for (RealCar* r : todo) trail = std::max(trail, lifeOf(terrainOf(r, 2)));
+  std::vector<uint8_t*> asideGroups, asideEmitters;
+  takeOff(groups, &asideGroups, [&](uint8_t* g) { return ours(At<const uint8_t*>(g, 0x10)); });
+  takeOff(emitters, &asideEmitters, [](uint8_t*) { return false; });
+  constexpr float kDt = 1.f / 60;
+  const int steps = static_cast<int>(trail / kDt);
   for (int k = steps; k >= 1; --k) {
     const float tau = k * kDt;
     for (RealCar* r : todo) {
-      if (tau > trailSec(r) + 1e-4f) continue;
       const float v = r->kmh / 3.6f;
       const float w = YawRateOf(*r);  // 0: a drift slides straight
       const float body = RowsHeadingDeg(r->car) / 57.29578f, beta = r->driftDeg / 57.29578f;
@@ -697,24 +755,27 @@ bool PreRoll() {
         const float x = m[row * 4], y = m[row * 4 + 1];
         m[row * 4] = x * cs - y * sn, m[row * 4 + 1] = x * sn + y * cs;
       }
-      const float vel[3] = {v * std::cos(th0 + turn), v * std::sin(th0 + turn), 0};
-      // The smoke the game makes for this slide at a full ramp: rear slip from the sideways slide and the spin.
+      // The smoke the game makes for this slide with a full ramp: rear slip from the sideways slide and the spin.
       for (int i = 2; i < 4; ++i) {
-        int terrain = At<int>(r->car, kSurface + 4 * i);
-        if (terrain <= 0 || terrain > 0x1C) terrain = kRoad;  // a parked car's wheels were never read
+        const int terrain = terrainOf(r, i);
         const float* t = reinterpret_cast<const float*>(kTerrainTable + kTerrainStride * terrain);
         const float lo = t[0x60 / 4], hi = t[0x64 / 4];
         const float slide = std::hypot(DriftSpin(r->driftDeg), v * std::sin(beta));
         const float power = hi > lo ? std::clamp((slide - lo) / (hi - lo), 0.f, 1.f) : 0.f;
-        if (power > 0) trigger(At<void*>(r->car, kCri), nullptr, 3, power, terrain, 5 + i, pos, m, vel);
+        if (power <= 0) continue;
+        const float vel[3] = {-50.f * power * m[0], -50.f * power * m[1], -50.f * power * m[2]};
+        trigger(At<void*>(r->car, kCri), nullptr, 3, power, terrain, 5 + i, pos, m, vel);
       }
     }
     ParticleStep(kParticles, nullptr, kDt);
   }
+  putBack(groups, asideGroups);
+  putBack(emitters, asideEmitters);
   for (RealCar* r : todo) {
     r->trailMade = true;
-    U2LOG("realcar %d: drift trail made (%.2f s, %.1f m, drift %.0f deg, %.0f km/h)", r->slot + 1, trailSec(r),
-          trailSec(r) * r->kmh / 3.6f, r->driftDeg, r->kmh);
+    U2LOG("realcar %d: drift trail made (%.1f s, %.0f m, drift %.0f deg, %.0f km/h); %zu other smoke groups and %zu "
+          "emitters set aside meanwhile",
+          r->slot + 1, trail, trail * r->kmh / 3.6f, r->driftDeg, r->kmh, asideGroups.size(), asideEmitters.size());
   }
   return true;
 }
