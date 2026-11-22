@@ -257,11 +257,16 @@ void Drive(RealCar& r) {
 //   are never written: they stay the springs' and tyres' own.
 // A hit (the velocity after the step more than 4 m/s off what we set; tyre forces alone move it under 1 m/s per 60 Hz
 // step at their 4 g) ends the hold.
-// A drifting car slides straight along its Heading (user 2026-11-22: Steer only turns the wheels in a drift; a curved
-// drift would be its own row); without Drift it turns at the bicycle-model rate from Steer.
+// A drifting car goes round a corner on its own, towards the side its nose points (Drift Left turns left), as tight as
+// a drift at about 0.9 g: radius v^2 / 8.8 m/s^2, 63 m at 85 km/h, 8 m at 30 km/h, turning at most 60 deg/s (user
+// 2026-11-22: a straight slide is no drift, and its smoke made two straight lines). Steer only turns the wheels in a
+// drift. Without Drift the car turns at the bicycle-model rate from Steer.
 float YawRateOf(const RealCar& r) {
-  if (r.driftDeg != 0) return 0.f;
   const float v = r.kmh / 3.6f;
+  if (r.driftDeg != 0) {
+    constexpr float kLateral = 8.8f, kMaxYaw = 60.f / 57.29578f;
+    return std::copysign(std::min(kLateral / std::max(v, 1.f), kMaxYaw), r.driftDeg);
+  }
   return r.wheelbase > 0.5f ? v * std::tan(r.steerDeg / 57.29578f) / r.wheelbase : 0.f;
 }
 void HoldDrift(RealCar& r) {
