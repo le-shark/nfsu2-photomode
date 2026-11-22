@@ -32,8 +32,8 @@ void Turn(uint8_t* car, float headingDeg);
 void SetShown(uint8_t* car, bool shown);
 // What its driver holds while the world runs: speed (0 = parked, brake held) and the front wheels' angle (+ = left).
 // driftDeg (user 2026-11-22): the body's angle to its direction of travel (+ = nose left, 0 = no drift); with a speed
-// the car slides at that angle along a path curved by Steer (wheelbase in metres), the front wheels countersteer and
-// the rear tyres smoke.
+// the car slides straight at that angle, Steer only turns its front wheels (user 2026-11-22), and the rear tyres smoke
+// (wheelbase in metres, for Steer's curve without Drift).
 void SetDrive(uint8_t* car, float kmh, float steerDeg, float driftDeg, float wheelbase);
 // The world is frozen (photo mode open): a drifting car whose smoke trail is not in the scene yet gets one, a second
 // of the game's own tyre smoke emitted along its past path and aged with the particle step (which ages every particle

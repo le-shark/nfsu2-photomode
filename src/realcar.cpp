@@ -187,17 +187,9 @@ void LogChanges(RealCar& r) {
 }
 
 bool Drifting(const RealCar& r) { return r.driftDeg != 0 && r.kmh > 0; }
-// The front wheels' angle: Steer, or in a drift the countersteer (the wheels point back along the direction of travel,
-// plus the path's own steer), within the Steer row's limits.
-float YawRateOf(const RealCar& r);  // below
-float WheelDeg(const RealCar& r) {
-  if (r.driftDeg == 0) return r.steerDeg;
-  // Zero slip at the front axle (investigation 2026-11-22): in the body frame the car moves at (v cos b, -v sin b) and
-  // turns at r, so the front axle (about half the wheelbase ahead of the centre) moves at (v cos b, -v sin b + r a).
-  const float v = std::max(r.kmh / 3.6f, 1.f), b = r.driftDeg / 57.29578f, a = r.wheelbase * 0.5f;
-  const float deg = std::atan2(-v * std::sin(b) + YawRateOf(r) * a, v * std::cos(b)) * 57.29578f;
-  return std::clamp(deg, -40.f, 40.f);
-}
+// The front wheels' angle: always Steer (user 2026-11-22: each row one visible thing; Steer is the wheels you see, in a
+// drift too, so countersteer is the user's choice).
+float WheelDeg(const RealCar& r) { return r.steerDeg; }
 
 // Physics mode only on a loaded track section: with Car+0x5C0 = 0 the mode switch turns 1 / 3 into 4, the belt, whose
 // mover follows the AI planner (0x5F471E; research section 5).
@@ -264,7 +256,10 @@ void Drive(RealCar& r) {
 //   are never written: they stay the springs' and tyres' own.
 // A hit (the velocity after the step more than 4 m/s off what we set; tyre forces alone move it under 1 m/s per 60 Hz
 // step at their 4 g) ends the hold.
+// A drifting car slides straight along its Heading (user 2026-11-22: Steer only turns the wheels in a drift; a curved
+// drift would be its own row); without Drift it turns at the bicycle-model rate from Steer.
 float YawRateOf(const RealCar& r) {
+  if (r.driftDeg != 0) return 0.f;
   const float v = r.kmh / 3.6f;
   return r.wheelbase > 0.5f ? v * std::tan(r.steerDeg / 57.29578f) / r.wheelbase : 0.f;
 }
@@ -673,7 +668,7 @@ bool PreRoll() {
     const float tau = k * kDt;
     for (RealCar* r : todo) {
       const float v = r->kmh / 3.6f;
-      const float w = r->wheelbase > 0.5f ? v * std::tan(r->steerDeg / 57.29578f) / r->wheelbase : 0.f;
+      const float w = YawRateOf(*r);  // 0: a drift slides straight
       const float body = RowsHeadingDeg(r->car) / 57.29578f, beta = r->driftDeg / 57.29578f;
       const float th0 = body - beta, turn = -w * tau;  // travel heading now; the turn back to tau seconds ago
       // Centre of gravity tau seconds back along the arc (composite_math Arc with t = -tau).
