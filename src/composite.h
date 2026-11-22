@@ -102,6 +102,11 @@ bool InstallDraw();
 void InstallPatches();
 // The exposure time the draw uses this frame, and whether photo mode is open in a race.
 void SetDrawState(bool active, float t);
+// The travel arrow (user 2026-11-22): the game's GPS arrow, half size and see-through, over car c pointing along its
+// direction of travel (heading minus drift); null hides it. Photo mode sets it each frame only while it may show (a car's
+// screen open, no photo or focus probe being rendered), so it never reaches a photo.
+void SetArrow(const Car* c);
+bool ArrowShown();
 
 // Magazine Background (user 2026-11-08, racers and Composition's cars added 2026-11-09): while on, the player's car,
 // every racer and every Composition real car the car pass drew (traffic not) is drawn once more right after the car

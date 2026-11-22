@@ -893,6 +893,27 @@ HRESULT __stdcall GhostDip(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT base, UI
     d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     return hr;
   }
+  if (g_ghostRound >= 4) {
+    // The travel arrow (DrawArrow): its glow strip binds additive (dest ONE, [0x86EAE8] == 2) and must keep it (a lerp
+    // would show its black texels): no depth from it, drawn as is in the blended round.
+    if (Var<int>(0x86EAE8) == D3DBLEND_ONE) return g_ghostRound == 4 ? S_OK : d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
+    if (g_ghostRound == 4) {
+      d->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+      hr = d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
+      d->SetRenderState(D3DRS_COLORWRITEENABLE, 7);
+      return hr;
+    }
+    d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+    d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVBLENDFACTOR);
+    d->SetRenderState(D3DRS_BLENDFACTOR, 0xA6A6A6A6);  // about 65 %: see-through but clearly visible (user 2026-11-22)
+    hr = d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
+    d->SetRenderState(D3DRS_ALPHABLENDENABLE, Var<int>(0x86EAE0));
+    d->SetRenderState(D3DRS_SRCBLEND, Var<int>(0x86EAE4));
+    d->SetRenderState(D3DRS_DESTBLEND, Var<int>(0x86EAE8));
+    d->SetRenderState(D3DRS_BLENDFACTOR, 0xFFFFFFFF);
+    return hr;
+  }
   if (g_ghostRound == 1) {
     d->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
     hr = d->DrawIndexedPrimitive(t, base, minIdx, nv, start, pc);
@@ -919,7 +940,8 @@ __declspec(naked) void GhostDipThunk() {
 }
 
 HRESULT __stdcall GhostDpup(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, UINT pc, const void* data, UINT stride) {
-  if (g_ghostRound == 1 || g_ghostRound == 3) return S_OK;  // the shadow once, in the blended round; never in the mask
+  // The shadow once, in the blended round; never in the mask or the arrow
+  if (g_ghostRound == 1 || g_ghostRound == 3 || g_ghostRound >= 4) return S_OK;
   return d->DrawPrimitiveUP(t, pc, data, stride);
 }
 
@@ -1075,9 +1097,67 @@ void MaskPass() {
   if (nLights >= 0) RestoreLightOrder(order, nLights);
 }
 
+// ---- the travel arrow (user 2026-11-22: the game's GPS arrow, smaller and see-through, over the car being set up) -------
+// The GPS arrow is the solid MARKER_GPS_AID (bStringHash 0x43825817, GLOBAL\InGameCommon.bun, resident in game). Each
+// human player object C ([0x8900B4 + 4i], count [0x8900BC]) gets its eModel in SetPlayerInstance 0x5F3E10: pool get
+// 0x440E50([0x82DA88]), eModel::Init 0x493600(hash), stored at C+0x110 (0x5F3E8B..0x5F3EC2) [checked], with or without a
+// GPS route. The game draws it in the car pass (0x5F3CB0 -> 0x5EAC90) with eViewPlatInterface::Render 0x5C5930
+// thiscall(view; model, matrix, light 0, flags 0, blend 0) (0x5EAE7C..0x5EAEA9) [checked], rows X = up x W, Y = W x X,
+// Z = W = -(direction): the tip is at local -Z (bounds z -2.589..0.638, x +-0.97). Research: GPS arrow investigation
+// 2026-11-22 (docs/research/2026-11-22-composition-drift.md). We use the same eModel (never Init / UnInit it) with our
+// own matrix, after the car flush, in two rounds as the ghost (depth, then blended); the world shader takes a uniform
+// scale (prelit, no normals). Skip cache of SetWorld 0x5BDDE0: [0x876850] zeroed first (as daylight SwapFields).
+constexpr uint32_t kGpsArrowHash = 0x43825817;
+using ViewRenderFn = void(__fastcall*)(void*, void*, void*, const float*, void*, unsigned, const float*);
+const ViewRenderFn ViewRender = reinterpret_cast<ViewRenderFn>(0x5C5930);
+const Car* g_arrowCar = nullptr;
+alignas(16) float g_arrowMatrix[16];
+bool g_arrowLogged = false;
+
+void* GpsArrowModel() {
+  if (Var<int>(0x8900BC) <= 0) return nullptr;
+  auto* player = Var<uint8_t*>(0x8900B4);
+  if (!player) return nullptr;
+  auto* model = At<uint8_t*>(player, 0x110);
+  if (!model || At<uint32_t>(model, 8) != kGpsArrowHash || !At<void*>(model, 0xC)) return nullptr;
+  return model;
+}
+
+void DrawArrow() {
+  const Car* c = g_arrowCar;
+  if (!c || !HasReal(*c)) return;
+  void* model = GpsArrowModel();
+  if (!g_arrowLogged) {
+    g_arrowLogged = true;
+    U2LOG("composite: travel arrow model %p (MARKER_GPS_AID %s)", model, model ? "found" : "missing: no arrow");
+  }
+  if (!model) return;
+  Vec3 pos, rows[3];
+  if (!realcar::Pose(c->spawn->real, &pos, rows)) return;
+  // Over the roof, along the direction of travel (the body's heading minus the drift); about half size.
+  const float yaw = (realcar::HeadingDeg(c->spawn->real) - c->driftDeg) * kDegToRad;
+  constexpr float kScale = 0.5f, kHeight = 2.0f;
+  const Vec3 f{std::cos(yaw), std::sin(yaw), 0};
+  const Vec3 centre = pos + rows[2] * kHeight;
+  const Vec3 p = centre - f * (0.976f * kScale);  // the arrow's own centre at local z -0.976
+  float* m = g_arrowMatrix;
+  const Vec3 x{f.y, -f.x, 0}, y{0, 0, 1}, z{-f.x, -f.y, 0};  // up x W, W x X, W = -f
+  const Vec3 r[3] = {x, y, z};
+  for (int i = 0; i < 3; ++i) m[i * 4] = r[i].x * kScale, m[i * 4 + 1] = r[i].y * kScale, m[i * 4 + 2] = r[i].z * kScale, m[i * 4 + 3] = 0;
+  m[12] = p.x, m[13] = p.y, m[14] = p.z, m[15] = 1;
+  for (int round = 4; round <= 5; ++round) {
+    g_ghostRound = round;
+    Var<uint32_t>(0x876850) = 0;
+    ViewRender(g_lastCarView, nullptr, model, m, nullptr, 0, nullptr);
+    Flush();
+  }
+  g_ghostRound = 0;
+}
+
 void __cdecl GhostPass() {
   MaskPass();
   if (!Active() || !g_lastCarView) return;
+  DrawArrow();
   for (Car& c : s.cars) {
     if (!Drawable(c) || !c.ghost) continue;
     Spawn& sp = *c.spawn;
@@ -1520,6 +1600,9 @@ void SetDrawState(bool active, float t) {
   s.drawActive = active;
   s.drawT = t;
 }
+
+void SetArrow(const Car* c) { g_arrowCar = c && HasReal(*c) ? c : nullptr; }
+bool ArrowShown() { return g_arrowCar && GpsArrowModel(); }
 
 namespace {
 struct SavedCar {

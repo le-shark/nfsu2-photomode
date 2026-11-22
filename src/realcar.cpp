@@ -108,6 +108,7 @@ struct RealCar {
   float driftDeg = 0, wheelbase = 2.6f;
   bool holding = false, driftBroken = false, trailMade = false;
   float setVel[3] = {};
+  int holdCount = 0;
   DWORD lastDriftLog = 0;
 };
 std::vector<RealCar> g_cars;
@@ -128,7 +129,7 @@ float WrapDegF(float d);
 // (0x5A2C36..0x5A2D33) [checked]. Left alone a set slip dies in about 0.25 s (mode-3 tyres, 4 g per wheel), so a drift is
 // held by setting the state before every world update: our world-update hook runs at 0x60A032, before the bodies step
 // 0x60A05B, so the tyres' first sub-step sees it.
-auto RbSetState = Fn<void(__fastcall*)(void*, void*, const float*, const float*, const float*, const float*, int)>(0x59B9B0);
+// (SetState is not used: HoldDrift below says why.)
 // The per-car tyre-effect pass 0x5F5730 thiscall(float dist) ret 4 (skid smoke, tyre spew, drive-over...): its only
 // caller is DoTimestep's loop over the World car array (0x60A1F5), gated by dist < 150, DriverInfo+4 != 3, Car+0x998 ==
 // 0, Car+0x550 != 0, Car+0x5CC != 0 [checked]. Our cars are not in that array, so the game never smoked them (tester
@@ -185,8 +186,14 @@ void LogChanges(RealCar& r) {
 bool Drifting(const RealCar& r) { return r.driftDeg != 0 && r.kmh > 0; }
 // The front wheels' angle: Steer, or in a drift the countersteer (the wheels point back along the direction of travel,
 // plus the path's own steer), within the Steer row's limits.
+float YawRateOf(const RealCar& r);  // below
 float WheelDeg(const RealCar& r) {
-  return r.driftDeg != 0 ? std::clamp(r.steerDeg - r.driftDeg, -40.f, 40.f) : r.steerDeg;
+  if (r.driftDeg == 0) return r.steerDeg;
+  // Zero slip at the front axle (investigation 2026-11-22): in the body frame the car moves at (v cos b, -v sin b) and
+  // turns at r, so the front axle (about half the wheelbase ahead of the centre) moves at (v cos b, -v sin b + r a).
+  const float v = std::max(r.kmh / 3.6f, 1.f), b = r.driftDeg / 57.29578f, a = r.wheelbase * 0.5f;
+  const float deg = std::atan2(-v * std::sin(b) + YawRateOf(r) * a, v * std::cos(b)) * 57.29578f;
+  return std::clamp(deg, -40.f, 40.f);
 }
 
 // Physics mode only on a loaded track section: with Car+0x5C0 = 0 the mode switch turns 1 / 3 into 4, the belt, whose
@@ -241,10 +248,23 @@ void Drive(RealCar& r) {
   }
 }
 
-// Before each world update: the drift's velocity and yaw rate, set on the rigid body. The body keeps its own pose (the
-// physics moved it), so the slide angle is measured from where it points now and never accumulates an error; the
-// vertical velocity and the roll / pitch rates stay the physics' own. A hit (the velocity after the step more than
-// 4 m/s off what we set; tyre forces alone move it under 1 m/s per 60 Hz step at their 4 g) ends the hold.
+// Before each world update: the drift's speed and yaw rate, written into the rigid body the way the game's own movers do
+// (investigation 2026-11-22, docs/research/2026-11-22-composition-drift.md "Nosedive"). Not SetState 0x59B9B0: it builds
+// angular momentum with the free-body inverse inertia RB+0x170 (0x59BA25..0x59BA47) while the mode-3 integrator, on the
+// ground (RB+0x158 = 1, set each update at 0x5AAF48 from Car+0x424), turns momentum back into angular velocity with RB+
+// 0x1B0, the same inertia with I_zz x CarTypeInfo+0x160 (k about 2.2) (0x59C71F..0x59C72A) [checked]; fed back every
+// update that mismatch pumped pitch and roll up ([game] 2026-11-22: the car nosedived within a 1/30 s photo). So:
+// - linear: momentum RB+0x70/+0x74 = mass [RB+0x164] x v and velocity RB+0xA0/+0xA4 (SetState's p = m v, 0x59B9E4); the
+//   vertical stays the physics' own;
+// - yaw about the body's up axis u (rows row 2, RB+0x50) only, as the game's 0x5A4615..0x5A4646 does with the inverse
+//   inertia the integrator uses ([RB+0x158] ? RB+0x1B0 : RB+0x170, element +0x28): L += d I_up u, w += d u. Pitch and roll
+//   are never written: they stay the springs' and tyres' own.
+// A hit (the velocity after the step more than 4 m/s off what we set; tyre forces alone move it under 1 m/s per 60 Hz
+// step at their 4 g) ends the hold.
+float YawRateOf(const RealCar& r) {
+  const float v = r.kmh / 3.6f;
+  return r.wheelbase > 0.5f ? v * std::tan(r.steerDeg / 57.29578f) / r.wheelbase : 0.f;
+}
 void HoldDrift(RealCar& r) {
   if (!r.holding) return;
   uint8_t* rb = Rb(r.car);
@@ -256,24 +276,37 @@ void HoldDrift(RealCar& r) {
     U2LOG("realcar %d: drift let go: velocity %.1f m/s off after a step (a hit?)", r.slot + 1, std::sqrt(dx * dx + dy * dy));
     return;
   }
-  const float v = r.kmh / 3.6f;
-  const float yawRate = r.wheelbase > 0.5f ? v * std::tan(r.steerDeg / 57.29578f) / r.wheelbase : 0.f;
+  const float v = r.kmh / 3.6f, yawRate = YawRateOf(r);
   const float travel = (RowsHeadingDeg(r.car) - r.driftDeg) / 57.29578f;
-  float pos[4], rows[16], vel[3], ang[3];
-  std::memcpy(pos, rb + 0x20, sizeof(float) * 3);
-  pos[3] = 1;
-  std::memcpy(rows, rb + 0x30, sizeof rows);
-  vel[0] = v * std::cos(travel), vel[1] = v * std::sin(travel), vel[2] = At<float>(rb, 0xA8);
-  ang[0] = At<float>(rb, 0xC0), ang[1] = At<float>(rb, 0xC4), ang[2] = yawRate;
-  RbSetState(rb, nullptr, pos, rows, vel, ang, 0);
-  r.setVel[0] = vel[0], r.setVel[1] = vel[1], r.setVel[2] = vel[2];
+  const float mass = At<float>(rb, 0x164);
+  const float vx = v * std::cos(travel), vy = v * std::sin(travel);
+  At<float>(rb, 0x70) = mass * vx, At<float>(rb, 0x74) = mass * vy;
+  At<float>(rb, 0xA0) = vx, At<float>(rb, 0xA4) = vy;
+  const float* u = reinterpret_cast<const float*>(rb + 0x50);
+  float* w = reinterpret_cast<float*>(rb + 0xC0);
+  float* L = reinterpret_cast<float*>(rb + 0x80);
+  const bool grounded = At<int>(rb, 0x158) != 0;
+  const float iinv = At<float>(rb, (grounded ? 0x1B0 : 0x170) + 0x28);
+  const float before = w[0] * u[0] + w[1] * u[1] + w[2] * u[2];
+  const float d = yawRate - before;
+  if (iinv > 0)
+    for (int k = 0; k < 3; ++k) L[k] += d / iinv * u[k], w[k] += d * u[k];
+  r.setVel[0] = vx, r.setVel[1] = vy, r.setVel[2] = 0;
+  ++r.holdCount;
+  if (r.holdCount <= 16 || r.holdCount % 16 == 0) {
+    const float tilt = std::acos(std::clamp(u[2], -1.f, 1.f)) * 57.29578f;
+    U2LOG("realcar %d: hold #%d grounded %d tilt %.2f deg pitch/roll %.1f deg/s yaw set %.1f / after last step %.1f deg/s, "
+          "speed %.0f km/h",
+          r.slot + 1, r.holdCount, grounded, tilt, std::hypot(w[0] - yawRate * u[0], w[1] - yawRate * u[1]) * 57.29578f,
+          yawRate * 57.29578f, before * 57.29578f, std::hypot(now[0], now[1]) * 3.6f);
+  }
 }
 
 // After the world update: the game's tyre effects for our cars, as DoTimestep's array loop does for its own. A drifting
 // car's rear slip is raised by its wheelspin for the length of the call (the next post step writes the physics' own).
 void Effects(RealCar& r) {
   if (At<int>(r.car, kMode) != kModePhysics || !r.car[kDrawn] || !At<void*>(r.car, kEffectsOn) ||
-      At<int>(r.car, kEffectsOff) || At<int>(r.driver, 4) == 3)
+      r.car[kEffectsOff] || At<int>(r.driver, 4) == 3)  // 0x998 is a byte (0x60A1D1)
     return;
   float saved[4];
   float* slip = reinterpret_cast<float*>(r.car + kSlip + 16);  // wheels 2 and 3
@@ -600,6 +633,7 @@ void Kick() {
     r.holding = Drifting(r);
     r.driftBroken = false;
     r.setVel[0] = r.setVel[1] = r.setVel[2] = 0;
+    r.holdCount = 0;
     // Full smoke from the start: the skid timers past the game's 4 s ramp (they reset when a wheel stops sliding).
     if (r.holding)
       for (int i = 0; i < 4; ++i) At<float>(r.car, kSkidTimer + 4 * i) = 4.f;

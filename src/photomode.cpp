@@ -288,6 +288,7 @@ struct PhotoMode {
   int savedMirror = 0;
   LARGE_INTEGER previewStart{};
   bool captureContinued = false;  // the capture started from the preview's samples
+  bool arrowShown = false;        // Composition's travel arrow is drawn (composite::SetArrow): never continue from its mean
   int captureFromSample = 0;
   LARGE_INTEGER captureStart{};
 };
@@ -1344,6 +1345,8 @@ void StartCapture() {
       U2LOG("capture: no screen-size target; photo with in-game FSAA (top row / left column)");
     }
   }
+  if (realcar::PreRoll()) RestartPreview();  // a drift trail still owed (photo taken from a car's screen)
+  composite::SetArrow(nullptr);              // the travel arrow never in a photo (it was set for this frame)
   std::string err;
   if (!g->capture.Start(Device(), p, &err)) {
     FreeSupersample();
@@ -1356,7 +1359,8 @@ void StartCapture() {
   // A 1x photo without shutter is exactly what the preview accumulates: continue from its samples
   // (instant when it has converged). Anything else starts from an empty mean. Not with in-game FSAA (noMsaa): the
   // preview's samples are MSAA frames with the light top row / left column (user 2026-10-21: fresh samples instead).
-  g->captureContinued = p.sample.tiles == 1 && p.shutterSec == 0 && !g->noMsaa && CurrentKey() == g->accKey;
+  g->captureContinued = p.sample.tiles == 1 && p.shutterSec == 0 && !g->noMsaa && CurrentKey() == g->accKey &&
+                        !g->arrowShown;
   // Tiles empty the mean in the Render3D hook, after holding the frame on screen (see FramePlan); a fresh 1x photo
   // empties it at its first sample (Render3DDetour), so the preview stays on screen until then.
   g->resetBeforeSample = !g->captureContinued && p.sample.tiles == 1;
@@ -2051,7 +2055,11 @@ std::string RowValue(int row) {
     else if (row == RowCarDrift)
       c->driftDeg == 0 ? std::snprintf(b, sizeof b, "Off")
                        : std::snprintf(b, sizeof b, "%.0f\xB0 %s", std::fabs(c->driftDeg), c->driftDeg > 0 ? "Left" : "Right");
-    else if (row == RowCarHeading) std::snprintf(b, sizeof b, "%.0f\xB0", c->headingDeg < 0 ? c->headingDeg + 360 : c->headingDeg);
+    else if (row == RowCarHeading) {
+      // User 2026-11-22: Heading is the direction of travel (the body minus its drift), so Drift never changes it.
+      const float travel = composite::WrapDeg(c->headingDeg - c->driftDeg);
+      std::snprintf(b, sizeof b, "%.0f\xB0", travel < 0 ? travel + 360 : travel);
+    }
   }
   return b;
 }
@@ -2449,11 +2457,28 @@ void Tick() {
   }
   if (!InGarage()) {
     composite::Tick();  // spawned cars' loads
-    // Drifting Composition cars get their smoke trail in the frozen scene (realcar.h); the preview starts again with it.
-    if (g->state == State::Active && !g->driving && realcar::PreRoll()) RestartPreview();
+    // Drifting Composition cars get their smoke trail in the frozen scene (realcar.h) once the car's screen is left (user
+    // 2026-11-22: no smoke changes while adjusting the car); the preview starts again with it. A photo taken from the
+    // car's screen makes it at its start (StartCapture).
+    if (g->state == State::Active && !g->driving && g->menuScreen != MenuScreen::Move && !g->placing &&
+        realcar::PreRoll())
+      RestartPreview();
     DropFailedCars();
   }
   composite::SetDrawState(g->state != State::Off && !InGarage(), g->compositeT);
+  {
+    // The travel arrow over the car being set up: only on its screen, never in a photo, a capture or the focus probe; the
+    // preview restarts when it appears or goes, so the mean never fades it in or out (StartCapture never continues from a
+    // mean that holds it).
+    composite::Car* arrow = g->state == State::Active && !g->driving && !g->placing && !g->frame.probe &&
+                                    g->menuScreen == MenuScreen::Move && !InGarage()
+                                ? ChosenCar()
+                                : nullptr;
+    composite::SetArrow(arrow);
+    const bool shown = composite::ArrowShown();
+    if (shown != g->arrowShown) RestartPreview();
+    g->arrowShown = shown;
+  }
   if (!menu::Open()) {
     // SwitchMenu closed it to rebuild the rows: the old package may take a frame or two to go.
     if (g->menuReopen > 0) {
