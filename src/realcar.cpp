@@ -660,13 +660,20 @@ bool PreRoll() {
     return false;
   }
   const auto trigger = reinterpret_cast<TriggerFn>(0x61FB97 + *reinterpret_cast<const int32_t*>(at + 1));
-  // One second of the car's past along its drift: the path runs at heading - drift and turns at the yaw rate Steer
-  // gives; the body keeps its angle to it. Emitted every 1/64 s (16 particle ticks), the particles stepped after each.
-  constexpr float kTrailSec = 1.f, kDt = 1.f / 64;  // [game] 2026-11-22, user: 2 s "too long"
-  const int steps = static_cast<int>(kTrailSec / kDt);
+  // The car's last moments along its drift: the path runs at heading - drift; the body keeps its angle to it. Emitted
+  // every 1/64 s (16 particle ticks), the particles stepped after each. How much: the smoke the game's own drifting car
+  // shows ([game] 2026-11-22, user's shot: the player's car beside ours has its smoke bunched at the rear tyres, while
+  // our 1 s at 88 km/h made two thin lines 24 m long, "like back to the future"; the game's smoke puffs are small while
+  // fresh). So at most 0.3 s and at most 5 m of road (0.2 s at 88 km/h).
+  constexpr float kDt = 1.f / 64;
+  auto trailSec = [](const RealCar* r) { return std::min(0.3f, 5.f / std::max(r->kmh / 3.6f, 1.f)); };
+  float longest = 0;
+  for (RealCar* r : todo) longest = std::max(longest, trailSec(r));
+  const int steps = std::max(1, static_cast<int>(longest / kDt));
   for (int k = steps; k >= 1; --k) {
     const float tau = k * kDt;
     for (RealCar* r : todo) {
+      if (tau > trailSec(r) + 1e-4f) continue;
       const float v = r->kmh / 3.6f;
       const float w = YawRateOf(*r);  // 0: a drift slides straight
       const float body = RowsHeadingDeg(r->car) / 57.29578f, beta = r->driftDeg / 57.29578f;
@@ -706,7 +713,8 @@ bool PreRoll() {
   }
   for (RealCar* r : todo) {
     r->trailMade = true;
-    U2LOG("realcar %d: drift trail made (%.1f s, drift %.0f deg, %.0f km/h)", r->slot + 1, kTrailSec, r->driftDeg, r->kmh);
+    U2LOG("realcar %d: drift trail made (%.2f s, %.1f m, drift %.0f deg, %.0f km/h)", r->slot + 1, trailSec(r),
+          trailSec(r) * r->kmh / 3.6f, r->driftDeg, r->kmh);
   }
   return true;
 }
