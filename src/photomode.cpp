@@ -2123,9 +2123,24 @@ void Look(RigInput* ri, float stickX, float stickY) {
 }
 
 // Free mode keeps its range around rangeCar once the target changed (CycleTarget); else around the target.
+// The free camera never goes under the ground (tester 2026-11-26, Discord: "lock the free camera so it doesn't pass
+// through the ground"): after each move, the static world straight below a point a little above the eye (u2::WorldRayHit,
+// as AimGround); an eye closer than kClear to it is lifted. The probe starts only kProbe above, so a bridge or roof over
+// the camera never counts, and a slope climbs at most kProbe per frame. Free mode only; no world in the garage.
+void KeepAboveGround() {
+  if (g->rig.mode != RigMode::Free || InGarage()) return;
+  constexpr float kClear = 0.3f, kProbe = 0.5f, kLen = 4;
+  Vec3& e = g->rig.eye;
+  float d;
+  if (!WorldRayHit(e + Vec3{0, 0, kProbe}, {0, 0, -1}, kLen, &d)) return;
+  const float ground = e.z + kProbe - d;
+  if (e.z < ground + kClear) e.z = ground + kClear;
+}
+
 void UpdateRig(const RigInput& ri, float dt) {
   const Vec3 range = g->rig.mode == RigMode::Free && g->rangeCar ? PoseOf(g->rangeCar, g->anchor).pos : g->anchor;
   g->rig.Update(ri, dt, range);
+  KeepAboveGround();
 }
 
 // While driving the keys and the pad drive the car: only the photo-mode key or pad Start (close), the Drive key or Esc /
@@ -2468,10 +2483,12 @@ void Tick() {
     // The travel arrow over the car being set up: only on its screen, never in a photo, a capture or the focus probe; the
     // preview restarts when it appears or goes, so the mean never fades it in or out (StartCapture never continues from a
     // mean that holds it).
+    // Only for a drifting car (user 2026-11-26): without drift the car points where it goes.
     composite::Car* arrow = g->state == State::Active && !g->driving && !g->placing && !g->frame.probe &&
                                     g->menuScreen == MenuScreen::Move && !InGarage()
                                 ? ChosenCar()
                                 : nullptr;
+    if (arrow && arrow->driftDeg == 0) arrow = nullptr;
     composite::SetArrow(arrow);
     const bool shown = composite::ArrowShown();
     if (shown != g->arrowShown) RestartPreview();
