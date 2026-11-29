@@ -43,6 +43,14 @@ constexpr Type kTypes[] = {
     {0xAFC10, "Dreads Girl - Cheer"}, {0xAFD50, "Dreads Girl - Group Cheer"},
 };
 constexpr int kTypeCount = static_cast<int>(sizeof kTypes / sizeof kTypes[0]);
+// The four meshes and the one texture each uses (one 0x134012 entry each; research section 7.1) [checked, file walk].
+struct Mesh {
+  const char* solid;
+  const char* texture;
+};
+constexpr Mesh kMeshes[] = {
+    {"CROWD_MALE_01", "CAP"}, {"CROWD_MALE_02", "ARMY"}, {"CROWD_FEMALE_02", "FEMALE_BUNS"}, {"CROWD_FEMALE_01", "DREADS"}};
+constexpr int kMeshCount = static_cast<int>(sizeof kMeshes / sizeof kMeshes[0]);
 int WrapType(int t) { return ((t % kTypeCount) + kTypeCount) % kTypeCount; }
 
 auto LoadChunks = Fn<void(__cdecl*)(void*, int)>(0x577AB0);    // the game's walker: 0x570D70 per chunk + tail
@@ -76,6 +84,22 @@ constexpr uintptr_t kNisQueued = 0x827B00;
 constexpr uintptr_t kPools[3] = {0x8A1BCC, 0x827B54, 0x8A1D08};
 constexpr const char* kPoolNames[3] = {"SpaceNode", "AnimCtrl", "WorldModel"};
 constexpr int kMaxPeople = 20;
+// Textures. eSolid +0x19 texture count (s8), +0x2C table {hash, TextureInfo*} x count: the load bind 0x4907A0 fills
+// each entry with 0x4901D0(hash, 1, 0) (0x4907AC..0x4907D7) and the body draw reads the pointer straight from it
+// (0x5C5A8C..0x5C5A97) [checked]. Not found, the entry gets the default texture [0x82DB08] (0x4902AF), which is
+// DEFAULTALPHA (hash 0x66994F4A, 0x48FDE0..0x48FDF3), and the draw skips every strip whose texture hash is [0x870A18]
+// = that hash (0x5C5A9B..0x5C5AA4) [checked]: the body is invisible, only its blob shadow shows. The lookup walks the
+// packs from the head of 0x830AF0 (0x4901E0..0x490248) while a new pack joins at the tail (0x48FCC4..0x48FCDF), so a
+// texture of the same name in another pack wins [checked]; and it skips the walk when the bucket byte
+// [0x833784 + (hash & 0x1FFF)] is 0 (0x4901F6..0x490205).
+constexpr uintptr_t kDefaultTexture = 0x82DB08;
+constexpr uintptr_t kDefaultAlphaHash = 0x870A18;
+constexpr uintptr_t kTextureBuckets = 0x833784;
+// The TPK's TextureInfos stay in place in our buffer: 0x494380 passes the 0x33310004 payload to 0x4919E0
+// (0x4943FA..0x49441A, 0x4944A7..0x4944B0), which registers entries 0x7C bytes apart (0x491A1B), each one's hash at
+// +0x24 (0x48FD51, 0x48FD6A) [checked].
+constexpr uint32_t kTpk = 0xB3300000, kTpkInfo = 0xB3310000, kTpkTextures = 0x33310004;
+constexpr uint32_t kTextureInfoSize = 0x7C;
 
 // Bones of the crowd skeletons Bip02 / Bip03 (24 bones each): the index is the bone's offset in the skeleton ELF's .data
 // / 16, the same order in both [checked: the symtabs of the two 0xE34009 chunks, file offsets 0x6C580 / 0x6D800]:
@@ -95,7 +119,9 @@ struct Person {
 
 struct State {
   uint8_t* buf = nullptr;  // the whole bundle at its file offsets (the loaders work in place: kept until unloaded)
+  uint32_t size = 0;       // its size
   bool loaded = false;     // our chunks are loaded (false in reuse mode)
+  bool meshBad[kMeshCount] = {};  // a mesh whose texture could not be made ours: its types are not offered
   bool reuse = false;      // an NIS of the race was resident: its resources are used, nothing loaded
   std::vector<Person> people;
   uint32_t serial = 0;
@@ -135,15 +161,96 @@ bool ReadBundle() {
   }
   CloseHandle(f);
   if (!ok && s.buf) VirtualFree(s.buf, 0, MEM_RELEASE), s.buf = nullptr;
+  s.size = ok ? size : 0;
   return ok;
 }
 
-bool Resolves(const uint8_t* info) {
+// Which part of a type does not resolve: "" when all do.
+std::string Unresolved(const uint8_t* info) {
   void* bank = nullptr;
   int idx = 0;
-  return FindSkeleton(*reinterpret_cast<const uint32_t*>(info + 0x70)) &&
-         FindAnim(*reinterpret_cast<const uint32_t*>(info + 0x6C), &bank, &idx) == 1 &&
-         FindSolid(*reinterpret_cast<const uint32_t*>(info + 0x50), 0);
+  std::string missing;
+  if (!FindSkeleton(*reinterpret_cast<const uint32_t*>(info + 0x70))) missing += " skeleton";
+  if (FindAnim(*reinterpret_cast<const uint32_t*>(info + 0x6C), &bank, &idx) != 1) missing += " clip";
+  if (!FindSolid(*reinterpret_cast<const uint32_t*>(info + 0x50), 0)) missing += " mesh";
+  return missing;
+}
+
+bool InBuffer(const void* p) {
+  const auto* b = static_cast<const uint8_t*>(p);
+  return s.buf && b >= s.buf && b < s.buf + s.size;
+}
+
+// Our TextureInfo with this hash: the TPKs' 0x33310004 arrays inside the load range (chunk = id, size, payload;
+// containers have the top bit set) [checked, file walk: one texture per TPK].
+uint8_t* OurTexture(uint32_t hash) {
+  auto walk = [](uint32_t begin, uint32_t end, uint32_t id, auto&& each) {
+    for (uint32_t o = begin; o + 8 <= end;) {
+      const uint32_t cid = At<uint32_t>(s.buf, o), sz = At<uint32_t>(s.buf, o + 4);
+      if (o + 8 + sz > end) break;
+      if (cid == id && each(o + 8, o + 8 + sz)) return true;
+      o += 8 + sz;
+    }
+    return false;
+  };
+  uint8_t* found = nullptr;
+  walk(kLoadBegin, kLoadEnd, kTpk, [&](uint32_t b, uint32_t e) {
+    return walk(b, e, kTpkInfo, [&](uint32_t b2, uint32_t e2) {
+      return walk(b2, e2, kTpkTextures, [&](uint32_t b3, uint32_t e3) {
+        for (uint32_t t = b3; t + kTextureInfoSize <= e3; t += kTextureInfoSize)
+          if (At<uint32_t>(s.buf, t + 0x24) == hash) return found = s.buf + t, true;
+        return false;
+      });
+    });
+  });
+  return found;
+}
+
+// After our load: every crowd mesh must draw with our own texture. An entry left on the default (DEFAULTALPHA: an
+// invisible body) or bound to another pack's texture of the same name is pointed at ours, as the game's own repoint
+// 0x4907E0 writes entry +4 (0x490800..0x49082B) [checked]. Nothing to undo before the unload: 0x577B10 unloads the
+// solids before the TPKs (reverse file order), and the solid unload 0x493F20 never reads the texture table
+// (0x493F20..0x49405B: platform data, hash table, eModels, unlink) [checked]; a pack unload repoints only entries whose
+// TextureInfo +0x68 is that pack (0x490870..0x490886) [checked], and ours stay in our pack until our solids are gone.
+void CheckTextures() {
+  const auto defaultTexture = Var<uint8_t*>(kDefaultTexture);
+  const uint32_t defaultAlpha = Var<uint32_t>(kDefaultAlphaHash);
+  for (int m = 0; m < kMeshCount; ++m) {
+    s.meshBad[m] = false;
+    auto* solid = static_cast<uint8_t*>(FindSolid(StringHash(kMeshes[m].solid), 0));
+    if (!solid || !InBuffer(solid)) {
+      s.meshBad[m] = true;
+      U2LOG("crowd: mesh %s %s: its types are not offered", kMeshes[m].solid, solid ? "is another file's copy" : "not found");
+      continue;
+    }
+    const int count = static_cast<int8_t>(At<uint8_t>(solid, 0x19));
+    auto* table = At<uint8_t*>(solid, 0x2C);
+    for (int i = 0; i < count && table; ++i) {
+      const uint32_t hash = At<uint32_t>(table, i * 8);
+      auto* ti = At<uint8_t*>(table, i * 8 + 4);
+      const bool isDefault = !ti || ti == defaultTexture || At<uint32_t>(ti, 0x24) == defaultAlpha;
+      const bool ours = ti && InBuffer(ti) && !isDefault;
+      bool repointed = false;
+      if (!ours) {
+        if (uint8_t* mine = OurTexture(hash)) {
+          At<uint8_t*>(table, i * 8 + 4) = mine;
+          repointed = true;
+        } else {
+          s.meshBad[m] = true;
+        }
+      }
+      U2LOG("crowd: mesh %s texture %s (hash %08X) %p: in our file %s, DEFAULTALPHA %s, repointed %s, bucket byte %u%s",
+            kMeshes[m].solid, kMeshes[m].texture, hash, static_cast<void*>(ti), ours ? "yes" : "no",
+            isDefault ? "yes" : "no", repointed ? "yes" : "no", Var<uint8_t>(kTextureBuckets + (hash & 0x1FFF)),
+            s.meshBad[m] ? "; not ours and not found in our file: its types are not offered" : "");
+    }
+  }
+}
+
+bool MeshBad(uint32_t solidHash) {
+  for (int m = 0; m < kMeshCount; ++m)
+    if (s.meshBad[m] && StringHash(kMeshes[m].solid) == solidHash) return true;
+  return false;
 }
 
 bool Prepare(std::string* why) {
@@ -165,6 +272,7 @@ bool Prepare(std::string* why) {
   const bool tex = FindTexture(StringHash("CAP"), 0, 0) != nullptr;
   U2LOG("crowd: %s %s; skeleton Bip02 %d, solid CROWD_MALE_01 %d, texture CAP %d", kBundle,
         s.reuse ? "not loaded (a race NIS is resident: its copies are used)" : "loaded", skel, solid, tex);
+  if (s.loaded) CheckTextures();
   if (!Var<void*>(kShadowTexture)) {
     if (void* t = FindTexture(StringHash("CHARACTERSHADOW"), 0, 0)) {
       Var<void*>(kShadowTexture) = t;
@@ -245,7 +353,12 @@ bool Build(Person& p, std::string* why) {
   if (!Prepare(why)) return false;
   if (!PoolsHaveRoom()) return *why = "the game's character slots are full", false;
   const uint8_t* rec = s.buf + kTypes[p.type].record + 0x10;
-  if (!Resolves(rec)) return *why = "this type is not available here", false;
+  const std::string missing = Unresolved(rec);
+  if (!missing.empty() || (s.loaded && MeshBad(At<uint32_t>(const_cast<uint8_t*>(rec), 0x50)))) {
+    U2LOG("crowd: %s (record %X) not available: %s", kTypes[p.type].name, kTypes[p.type].record,
+          missing.empty() ? "its mesh's texture is not ours" : ("not found:" + missing).c_str());
+    return *why = "this type is not available here", false;
+  }
   alignas(16) uint8_t info[0x90];
   std::memcpy(info, rec, sizeof info);
   At<uint32_t>(info, 0x04) = 0x50484D00u + (s.serial++ & 0xFF);  // any instance hash
@@ -380,6 +493,8 @@ void Clear() {
     U2LOG("crowd: %s unloaded", kBundle);
   }
   if (s.buf) VirtualFree(s.buf, 0, MEM_RELEASE), s.buf = nullptr;
+  s.size = 0;
+  for (bool& b : s.meshBad) b = false;
   if (s.crowdSaved) Var<int>(kCrowdEnable) = s.crowdWas, s.crowdSaved = false;
   s.reuse = false;
 }
