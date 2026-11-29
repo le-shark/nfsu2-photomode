@@ -347,6 +347,7 @@ struct Spawn {
   bool failNoted = false;  // TakeFailed reported it
   int model = 0, skin = 0;
   DWORD loadMs = 0;
+  DWORD modelMs = 0;  // when Model last changed (CycleModel): the load waits until the choice rests
   int freeBefore = 0;
   Wheels wheels;
   // The stand-in Car (docs/research/2026-11-06-composite-standin-car.md): never in the World list or the car tables;
@@ -591,9 +592,22 @@ int PickSkin(const Spawn& self) {
   return 0;
 }
 
-// The model list's entry into our ride, then the load (memory guard as the career preview's StartLoad).
+// The car loader's busy flag, loader+0x14 = 0x8A329C: set when a car job starts (LoadCar 0x63A8F9; LoadSkin 0x63ADC3),
+// cleared by the job's callback frames later (0x610A58; 0x61C8D4) [checked]. While it is set, a record whose load is in
+// flight sits in the loader cached (Unload 0x63AE00 frees only a record that never started, 0x63AE50..0x63AE61), and
+// evicting it (0x63A1B0 -> UnloadRideInfo 0x63A000, which never reads the record's state +0xC) frees the record while
+// the job still runs; the pool hands the same record to our next Load (LIFO, 0x43F920 / 0x440D40) and the late callback
+// 0x610A50 marks that new car loaded (investigation 2026-11-29, tester: "scrolling through the add car list too fast
+// crashes the game"). The game itself evicts only from ServiceLoading 0x63B160, with nothing in flight. So: never.
+bool LoaderBusy() { return At<int>(static_cast<uint8_t*>(kLoader), 0x14) != 0; }
+// Model stepped through quickly loads only the model it rests on (one load, not one per step).
+constexpr DWORD kModelRestMs = 300;
+
+// The model list's entry into our ride, then the load (memory guard as the career preview's StartLoad). Waits (stays
+// Waiting) while the loader runs a job or the Model choice has not rested yet.
 void StartLoad(Car& c) {
   Spawn& sp = *c.spawn;
+  if (LoaderBusy() || GetTickCount() - sp.modelMs < kModelRestMs) return;
   const std::vector<Model> models = ListModels();
   if (models.empty()) {
     sp.state = SpawnState::Failed;
@@ -1462,6 +1476,7 @@ void CycleModel(int dir) {
   c->car = nullptr;
   sp.model = model;
   c->name = ModelName(model);
+  sp.modelMs = GetTickCount();
   sp.state = SpawnState::Waiting;
   sp.failNoted = false;
   sp.why.clear();
