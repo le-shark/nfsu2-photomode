@@ -32,6 +32,9 @@ struct Settings {
   menu::Layout menuLayout;
   // [Debug]
   bool verbose = false;          // extra diagnostics in the log (cars, menu input, state after exit)
+  // Claude's test runs (user 2026-11-29): commands read from NFSU2PhotoMode.cmd next to the ASI (photomode.cpp
+  // RunTestCommands). Off unless the INI says so; never in the release's INI.
+  bool testCommands = false;
 
   void Load();
 };

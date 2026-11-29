@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -2332,6 +2334,224 @@ void UpdateFooterHint() {
   SyncFooter();
 }
 
+// ---- Test commands (Claude's test runs, user 2026-11-29: "record certain sequences to fasten things up") ------------
+// With [Debug] TestCommands = 1, a file NFSU2PhotoMode.cmd next to the ASI is read once per frame, deleted, and its
+// lines run in order (the driver writes it under another name and renames it, so it is never read half-written). Each
+// line logs `cmd: <line> -> ok` or `-> error: <why>`. They call what the keys call (Activate = Enter on a row, Adjust =
+// Left / Right, MenuBack = Esc), so a test still goes through the menu's own code; only aiming the camera and counting
+// key presses are skipped. Commands:
+//   open | close | back | state | mark <text>
+//   enter <row label>                     Enter on that row of the current screen
+//   row <row label> +N | -N | = <value>   Left / Right N times, or until the row shows <value>
+//   camera <x> <y> <z> <yaw> <pitch>      Free camera there (degrees; pitch < 0 looks down)
+//   orbit <yaw> <pitch> <dist> <height>
+//   aim <x> <y> <z>                       turn the camera to look at that point
+//   focal <mm>
+//   teleport <x> <y> <z> <heading>        the player's car (centre of gravity), at rest
+namespace testcmd {
+std::string Lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+std::string Trim(const std::string& s) {
+  const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+  return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+}
+// A row value as compared: lower case; letters, digits and . / - + only ("15\xB0 Left" matches "15 left").
+std::string Key(const std::string& v) {
+  std::string o;
+  for (char c : Lower(v))
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '/' || c == '-' || c == '+') o += c;
+  return o;
+}
+const char* ScreenName(MenuScreen s) {
+  switch (s) {
+    case MenuScreen::Main: return "Main";
+    case MenuScreen::Composition: return "Composition";
+    case MenuScreen::Move: return "Car";
+    case MenuScreen::Guy: return "Person";
+    case MenuScreen::Magazine: return "Magazine";
+  }
+  return "?";
+}
+// The row of the current screen whose label is `label` (any case), or -1.
+int FindRow(const std::string& label) {
+  for (int r : g->rows)
+    if (Lower(RowLabel(r)) == Lower(label)) return r;
+  return -1;
+}
+void LogState() {
+  const CamPose c = RigPose();
+  U2LOG("cmd state: state %d screen %s cursor \"%s\" placing %d camera %s eye (%.2f %.2f %.2f) yaw %.1f pitch %.1f "
+        "focal %.0f",
+        static_cast<int>(g->state), ScreenName(g->menuScreen), g->state != State::Off ? RowLabel(CursorRow()).c_str() : "",
+        g->placing, g->rig.mode == RigMode::Orbit ? "Orbit" : "Free", c.eye.x, c.eye.y, c.eye.z, g->rig.yaw, g->rig.pitch,
+        Focal());
+  if (g->state != State::Off)
+    for (int r : g->rows) U2LOG("cmd state:   row \"%s\" = \"%s\"", RowLabel(r).c_str(), RowValue(r).c_str());
+  if (uint8_t* p = PlayerCar(); p && !InGarage()) {
+    const Vec3 pos = CarPosition(p);
+    U2LOG("cmd state: player car at (%.2f %.2f %.2f)", pos.x, pos.y, pos.z);
+  }
+  for (int i = 0; i < composite::Count(); ++i) {
+    const composite::Car* k = composite::Get(i);
+    U2LOG("cmd state: car %d \"%s\" at (%.2f %.2f %.2f) heading %.1f speed %.0f steer %.1f drift %.0f%s", i + 1,
+          CarLabel(k).c_str(), k->at.x, k->at.y, k->at.z, k->headingDeg, k->speedKmh, k->steerDeg, k->driftDeg,
+          k->car ? "" : " (not loaded)");
+  }
+  for (int i = 0; i < crowd::Count(); ++i) {
+    const Vec3 p = crowd::PosOf(i);
+    U2LOG("cmd state: person %d \"%s\" at (%.2f %.2f %.2f) facing %.0f", i + 1, crowd::TypeName(crowd::TypeOf(i)).c_str(),
+          p.x, p.y, p.z, crowd::FacingOf(i));
+  }
+}
+// One command; "" = ok, else why not.
+std::string Run(const std::string& line) {
+  std::istringstream in(line);
+  std::string verb;
+  in >> verb;
+  verb = Lower(verb);
+  std::string rest;
+  std::getline(in, rest);
+  rest = Trim(rest);
+  auto nums = [&](int n, float* out) {
+    std::istringstream a(rest);
+    for (int i = 0; i < n; ++i)
+      if (!(a >> out[i])) return false;
+    return true;
+  };
+  const bool open = g->state != State::Off;
+  if (verb == "mark") {
+    U2LOG("cmd mark: %s", rest.c_str());
+    return "";
+  }
+  if (verb == "state") {
+    LogState();
+    return "";
+  }
+  if (verb == "open") {
+    if (open) return "already open";
+    const Scene s = DetectScene();
+    if (!CanEnter(s)) return std::string("cannot open here (scene ") + SceneName(s) + ")";
+    Enter(s);
+    return "";
+  }
+  if (verb == "teleport") {
+    float v[4];
+    if (!nums(4, v)) return "teleport <x> <y> <z> <heading>";
+    uint8_t* p = PlayerCar();
+    if (!p || InGarage()) return "no player car";
+    realcar::TeleportRaw(p, {v[0], v[1], v[2]}, v[3]);
+    if (open) RestartPreview();
+    return "";
+  }
+  if (!open) return "photo mode is closed";
+  if (g->state != State::Active) return "busy (capturing)";
+  if (verb == "close") {
+    Exit("test command", true);
+    return "";
+  }
+  if (verb == "back") {
+    MenuBack();
+    return "";
+  }
+  if (verb == "enter" || verb == "row") {
+    std::string label = rest, arg;
+    if (verb == "row") {
+      const size_t eq = rest.find('=');
+      if (eq != std::string::npos) {  // "= value": everything after '=' (values may hold '-' or '+', e.g. "-0")
+        label = Trim(rest.substr(0, eq));
+        arg = "=" + Trim(rest.substr(eq + 1));
+      } else {
+        const size_t at = rest.find_last_of("+-");
+        if (at == std::string::npos) return "row <label> +N | -N | = <value>";
+        label = Trim(rest.substr(0, at));
+        arg = Trim(rest.substr(at));
+      }
+    }
+    const int r = FindRow(label);
+    if (r < 0) return "no row \"" + label + "\" on the " + ScreenName(g->menuScreen) + " screen";
+    if (verb == "enter") {
+      Activate(r);
+      return "";
+    }
+    if (arg[0] == '=') {
+      const std::string want = Key(arg.substr(1));
+      for (int dir : {1, -1}) {
+        for (int i = 0; i < 400; ++i) {
+          if (Key(RowValue(r)) == want) return "";
+          const std::string before = RowValue(r);
+          Adjust(r, dir);
+          if (RowValue(r) == before) break;  // the end of a clamped row
+        }
+        if (Key(RowValue(r)) == want) return "";
+      }
+      return "\"" + label + "\" never showed \"" + want + "\" (now \"" + RowValue(r) + "\")";
+    }
+    const int n = std::atoi(arg.c_str() + 1);
+    for (int i = 0; i < n; ++i) Adjust(r, arg[0] == '+' ? 1 : -1);
+    return "";
+  }
+  if (verb == "camera") {
+    float v[5];
+    if (!nums(5, v)) return "camera <x> <y> <z> <yaw> <pitch>";
+    g->rig.SetMode(RigMode::Free, g->anchor);
+    g->rangeCar = nullptr;
+    g->rig.eye = {v[0], v[1], v[2]};
+    g->rig.yaw = v[3];
+    g->rig.pitch = Clamp(v[4], -kMaxPitch, kMaxPitch);
+    RestartPreview();
+    return "";
+  }
+  if (verb == "orbit") {
+    float v[4];
+    if (!nums(4, v)) return "orbit <yaw> <pitch> <dist> <height>";
+    g->rig.SetMode(RigMode::Orbit, g->anchor);
+    g->rig.yaw = v[0];
+    g->rig.pitch = Clamp(v[1], -kMaxPitch, kMaxPitch);
+    g->rig.SetOrbitDist(v[2]);
+    g->rig.orbitHeight = v[3];
+    RestartPreview();
+    return "";
+  }
+  if (verb == "aim") {
+    float v[3];
+    if (!nums(3, v)) return "aim <x> <y> <z>";
+    g->rig.AimAt(Vec3{v[0], v[1], v[2]} - RigPose().eye);
+    RestartPreview();
+    return "";
+  }
+  if (verb == "focal") {
+    float v[1];
+    if (!nums(1, v)) return "focal <mm>";
+    constexpr int n = static_cast<int>(sizeof lens::kFocals / sizeof lens::kFocals[0]);
+    g->focalMm = Clamp(v[0], lens::kFocals[0], lens::kFocals[n - 1]);
+    RestartPreview();
+    return "";
+  }
+  return "unknown command";
+}
+}  // namespace testcmd
+
+void RunTestCommands() {
+  if (!g->cfg.testCommands) return;
+  const std::string path = log::ModuleDir() + "NFSU2PhotoMode.cmd";
+  std::ifstream f(path);
+  if (!f) return;
+  std::vector<std::string> lines;
+  for (std::string l; std::getline(f, l);) {
+    l = testcmd::Trim(l);
+    if (!l.empty() && l[0] != '#') lines.push_back(l);
+  }
+  f.close();
+  DeleteFileA(path.c_str());
+  for (const std::string& l : lines) {
+    const std::string why = testcmd::Run(l);
+    if (why.empty()) U2LOG("cmd: %s -> ok", l.c_str());
+    else U2LOG("cmd: %s -> error: %s", l.c_str(), why.c_str());
+  }
+}
+
 void Tick() {
   LARGE_INTEGER now;
   QueryPerformanceCounter(&now);
@@ -2347,6 +2567,7 @@ void Tick() {
     }
   }
   menu::Tick();
+  RunTestCommands();
   if (g->state == State::Off) {
     // Closed: only the key that can open it, the pad only for the L3 + R3 combo; the full update polls all 255 keys
     // and the mouse every frame (2026-10-18 review).

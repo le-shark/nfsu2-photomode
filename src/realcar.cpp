@@ -183,6 +183,12 @@ RealCar* Find(const uint8_t* car) {
 }
 
 int HeadingU16(float deg) { return static_cast<int>(std::lround(deg / 360.f * 65536.f)) & 0xFFFF; }
+}  // namespace
+void TeleportRaw(uint8_t* car, const Vec3& centre, float headingDeg) {
+  const float pos[3] = {centre.x, centre.y, centre.z};
+  if (car) Teleport(car, nullptr, pos, 0.f, HeadingU16(headingDeg));
+}
+namespace {
 
 void LogChanges(RealCar& r) {
   const int mode = At<int>(r.car, kMode), drawn = r.car[kDrawn], section = r.car[kSection],

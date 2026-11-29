@@ -27,6 +27,8 @@ void SetBeforeWorldDies(void (*fn)());
 // Teleport, at rest, its movement mode kept: its drawn origin (Car+0x50) to `origin` facing headingDeg (the ground snap
 // settles it).
 void Place(uint8_t* car, const Vec3& origin, float headingDeg);
+// Any car (the player's: test commands), with the game's teleport as it is: centre of gravity to `centre`, at rest.
+void TeleportRaw(uint8_t* car, const Vec3& centre, float headingDeg);
 // Teleport, at rest: turned to headingDeg about its own centre of gravity.
 void Turn(uint8_t* car, float headingDeg);
 void SetShown(uint8_t* car, bool shown);

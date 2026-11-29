@@ -49,6 +49,7 @@ void Settings::Load() {
   menuLayout.backingAlpha = ini.GetInt("Menu", "BackingAlpha", menuLayout.backingAlpha);
 
   verbose = ini.GetBool("Debug", "Verbose", verbose);
+  testCommands = ini.GetBool("Debug", "TestCommands", testCommands);
   U2LOG("settings: hotkey=0x%02X padCombo=%d pauseMenu=%d drive=%d key=0x%02X move=%.1f sens=%.3f maxDist=%.0f out=%s", hotkey, padCombo, pauseMenuEntry, drive, driveKey, moveSpeed,
         mouseSensitivity, maxDistance, outputDir.c_str());
 }
