@@ -30,11 +30,20 @@ struct Rig {
   // the pivot.
   bool bounded = false;
   Vec3 boundMin, boundMax;
+  // The lowest the eye may be (photomode SetGroundFloor: the ground under it plus a clearance), both modes; an Orbit eye
+  // held up by it still looks at the pivot. Off (far below) until set.
+  float floorZ = -1e30f;
+  // The lowest the Orbit pivot may be (the ground under the car plus a clearance): a pivot under the road (Q lowers it
+  // to 2 m below the car's origin) left the held-up eye looking into the road, a black screen ([game] 2026-11-29).
+  float pivotFloorZ = -1e30f;
 
   Vec3 Bound(const Vec3& e) const {
-    if (!bounded) return e;
-    return {u2::Clamp(e.x, boundMin.x, boundMax.x), u2::Clamp(e.y, boundMin.y, boundMax.y),
-            u2::Clamp(e.z, boundMin.z, boundMax.z)};
+    Vec3 r = e;
+    if (bounded)
+      r = {u2::Clamp(e.x, boundMin.x, boundMax.x), u2::Clamp(e.y, boundMin.y, boundMax.y),
+           u2::Clamp(e.z, boundMin.z, boundMax.z)};
+    if (r.z < floorZ) r.z = floorZ;
+    return r;
   }
 
   static Vec3 Forward(float yawDeg, float pitchDeg) {
@@ -42,7 +51,11 @@ struct Rig {
     return {std::cos(p) * std::cos(y), std::cos(p) * std::sin(y), std::sin(p)};
   }
   Vec3 Forward() const { return Forward(yaw, pitch); }
-  Vec3 Pivot(const Vec3& anchor) const { return anchor + Vec3{0, 0, orbitHeight}; }
+  Vec3 Pivot(const Vec3& anchor) const {
+    Vec3 p = anchor + Vec3{0, 0, orbitHeight};
+    if (p.z < pivotFloorZ) p.z = pivotFloorZ;
+    return p;
+  }
 
   // Yaw/pitch looking along `dir` (pitch kept off the poles, where the up vector is undefined).
   void AimAt(const Vec3& dir) {

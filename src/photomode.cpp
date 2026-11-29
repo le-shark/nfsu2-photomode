@@ -1504,10 +1504,17 @@ std::string GuyLabel(int i) {
   return same > 1 ? name + " " + std::to_string(mine) : name;
 }
 
+// A reason as a toast: its first letter capitalised ("only in free roam" -> "Only in free roam"); the menu calls
+// them Person, so no "No guy:" in front (test pass 2026-11-29).
+std::string Sentence(std::string s) {
+  if (!s.empty() && s[0] >= 'a' && s[0] <= 'z') s[0] = static_cast<char>(s[0] - 'a' + 'A');
+  return s;
+}
+
 void StartPlacingGuy() {
   Vec3 at;
   if (!AimGround(&at)) {
-    Toast("Aim at the ground to place a guy");
+    Toast("Aim at the ground to place a person");
     return;
   }
   const CamPose cam = RigPose();
@@ -1515,7 +1522,7 @@ void StartPlacingGuy() {
   std::string why;
   const int i = crowd::Add(at, facing, g->spawnGuyType, &why);
   if (i < 0) {
-    Toast("No guy: " + why);
+    Toast(Sentence(why));
     return;
   }
   crowd::SetGhost(i, true);
@@ -1586,7 +1593,7 @@ void RemoveChosenGuy() {
 void CycleGuyType(int dir) {  // Add Guy while placing, and Type
   if (!HasGuy()) return;
   std::string why;
-  if (!crowd::SetType(g->guy, crowd::TypeOf(g->guy) + dir, &why)) Toast("No guy: " + why);
+  if (!crowd::SetType(g->guy, crowd::TypeOf(g->guy) + dir, &why)) Toast(Sentence(why));
   if (!HasGuy()) {  // the old type could not be rebuilt either
     g->guy = crowd::Count() - 1;
     g->placing = g->placingGuy = false;
@@ -2123,24 +2130,35 @@ void Look(RigInput* ri, float stickX, float stickY) {
 }
 
 // Free mode keeps its range around rangeCar once the target changed (CycleTarget); else around the target.
-// The free camera never goes under the ground (tester 2026-11-26, Discord: "lock the free camera so it doesn't pass
-// through the ground"): after each move, the static world straight below a point a little above the eye (u2::WorldRayHit,
-// as AimGround); an eye closer than kClear to it is lifted. The probe starts only kProbe above, so a bridge or roof over
-// the camera never counts, and a slope climbs at most kProbe per frame. Free mode only; no world in the garage.
-void KeepAboveGround() {
-  if (g->rig.mode != RigMode::Free || InGarage()) return;
-  constexpr float kClear = 0.3f, kProbe = 0.5f, kLen = 4;
-  Vec3& e = g->rig.eye;
-  float d;
-  if (!WorldRayHit(e + Vec3{0, 0, kProbe}, {0, 0, -1}, kLen, &d)) return;
-  const float ground = e.z + kProbe - d;
-  if (e.z < ground + kClear) e.z = ground + kClear;
+// The camera never goes under the ground (tester 2026-11-26, Discord: "lock the free camera so it doesn't pass through
+// the ground"; Claude's test pass 2026-11-29: an Orbit camera looking up at its car went 4 m under the courtyard, and a
+// Free camera started from there stayed under). Each frame the eye the rig would show is checked against the static
+// world (u2::WorldRayHit, as AimGround) and the rig's floor set to the ground plus kClear (rig.h Bound, both modes):
+// - the world straight below a point kProbe above the eye: anything within kLen means the eye is in the open (a bridge
+//   or roof above it never counts, it only looks down), and that surface is the ground;
+// - nothing below at all means the eye is under the world: the surface found looking down from the subject's height
+//   (the car the camera is around, which stands on the ground) at the eye's spot is the ground it went under.
+// A Free eye is also moved up itself, so it does not keep sinking out of sight below the floor. Not in the garage.
+void SetGroundFloor(const Vec3& subject) {
+  constexpr float kClear = 0.3f, kProbe = 0.5f, kLen = 50;
+  g->rig.floorZ = g->rig.pivotFloorZ = -1e30f;
+  if (InGarage()) return;
+  float d, ground;
+  if (WorldRayHit(subject + Vec3{0, 0, 1}, {0, 0, -1}, 4, &d)) g->rig.pivotFloorZ = subject.z + 1 - d + kClear;
+  Vec3 e, t, u;
+  g->rig.Compute(subject, &e, &t, &u);
+  if (WorldRayHit(e + Vec3{0, 0, kProbe}, {0, 0, -1}, kLen, &d)) ground = e.z + kProbe - d;
+  else if (const float top = subject.z + 1; e.z < top && WorldRayHit({e.x, e.y, top}, {0, 0, -1}, top - e.z + kLen, &d))
+    ground = top - d;
+  else return;
+  g->rig.floorZ = ground + kClear;
+  if (g->rig.mode == RigMode::Free && g->rig.eye.z < g->rig.floorZ) g->rig.eye.z = g->rig.floorZ;
 }
 
 void UpdateRig(const RigInput& ri, float dt) {
   const Vec3 range = g->rig.mode == RigMode::Free && g->rangeCar ? PoseOf(g->rangeCar, g->anchor).pos : g->anchor;
   g->rig.Update(ri, dt, range);
-  KeepAboveGround();
+  SetGroundFloor(g->anchor);
 }
 
 // While driving the keys and the pad drive the car: only the photo-mode key or pad Start (close), the Drive key or Esc /

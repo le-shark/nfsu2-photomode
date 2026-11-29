@@ -1413,7 +1413,7 @@ Car* AddSpawned(const Vec3& at, float headingDeg, int model) {
   int spawned = 0;
   for (const Car& c : s.cars) spawned += c.kind == Kind::Spawned;
   if (spawned >= kMaxSpawned) {
-    g_addError = "No more cars (7 at most)";
+    g_addError = "7 cars at most";  // the header cut "No more cars (7 at most)" (test pass 2026-11-29)
     return nullptr;
   }
   pooldiag::Check("Add Car");
