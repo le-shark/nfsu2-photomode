@@ -2436,6 +2436,11 @@ std::string Run(const std::string& line) {
     Enter(s);
     return "";
   }
+  if (verb == "pause") {  // the game's pause menu, through the Esc key's own handler (pauseentry.cpp)
+    if (open) return "photo mode is open";
+    if (!IsInGame()) return "not in a race or free roam";
+    return pause::PauseGame() ? "" : "the game refuses to pause now";
+  }
   if (verb == "teleport") {
     float v[4];
     if (!nums(4, v)) return "teleport <x> <y> <z> <heading>";

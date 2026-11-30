@@ -143,6 +143,15 @@ bool Install() {
   return true;
 }
 
+bool PauseGame() {
+  if (Var<uint8_t>(kPauseKeyBlock) || Var<uint8_t>(kPauseBlock2)) return false;
+  auto p = reinterpret_cast<uint8_t**>(u2::addr::PlayersByNumber)[0];
+  if (!p) return false;
+  using JoyFn = void(__fastcall*)(void*, void*, int, uint32_t, uint32_t);
+  Fn<JoyFn>(kPauseJoyHandler)(p, nullptr, *reinterpret_cast<int*>(p + 8), kJoyPause, 0);
+  return true;
+}
+
 bool ReopenPauseMenu() {
   // The handler refuses silently while either pause block is set (0x602C10..0x602C2E): Career+0x7138 (0x5004C0; the
   // photo menu's block is released a little later) and [0x85EF50]+0x1C (0x5012C0). Asked again next frame meanwhile.
