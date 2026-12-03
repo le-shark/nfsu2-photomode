@@ -2405,11 +2405,28 @@ void LogState() {
     const Vec3 pos = CarPosition(p);
     U2LOG("cmd state: player car at (%.2f %.2f %.2f)", pos.x, pos.y, pos.z);
   }
+  {
+    // The player camera's car to hide (the bumper / hood views), the mirror (0x8707DC; the override 0x8707E4 wins
+    // when non-zero), the menu hidden (H) and the racer tags (T).
+    void* hid = HiddenCarSlot();
+    U2LOG("cmd state: view hiddencar %s mirror %d override %d ui %s tags %s arrow %s driving %d paused %d",
+          !hid ? "none" : hid == PlayerCar() ? "player" : "other", Var<int>(0x8707DC), Var<int>(addr::MirrorOverride),
+          g->uiHidden ? "hidden" : "shown", g->racerTags ? "on" : "off", g->arrowShown ? "on" : "off",
+          g->driving ? 1 : 0, IsGamePaused() ? 1 : 0);
+  }
   for (int i = 0; i < composite::Count(); ++i) {
     const composite::Car* k = composite::Get(i);
-    U2LOG("cmd state: car %d \"%s\" at (%.2f %.2f %.2f) heading %.1f speed %.0f steer %.1f drift %.0f%s", i + 1,
-          CarLabel(k).c_str(), k->at.x, k->at.y, k->at.z, k->headingDeg, k->speedKmh, k->steerDeg, k->driftDeg,
-          k->car ? "" : " (not loaded)");
+    U2LOG("cmd state: car %d \"%s\" at (%.2f %.2f %.2f) heading %.1f speed %.0f steer %.1f drift %.0f travel %.1f%s",
+          i + 1, CarLabel(k).c_str(), k->at.x, k->at.y, k->at.z, k->headingDeg, k->speedKmh, k->steerDeg, k->driftDeg,
+          composite::WrapDeg(k->headingDeg - k->driftDeg), k->car ? "" : " (not loaded)");
+  }
+  {  // where the placed cars' game cars are now (a car record keeps its spot until it is synced)
+    uint8_t* real[16];
+    const int n = composite::RealCars(real, 16);
+    for (int i = 0; i < n; ++i) {
+      const Vec3 p = CarPosition(real[i]);
+      U2LOG("cmd state: real car %d at (%.2f %.2f %.2f)", i + 1, p.x, p.y, p.z);
+    }
   }
   for (int i = 0; i < crowd::Count(); ++i) {
     const Vec3 p = crowd::PosOf(i);
@@ -2452,6 +2469,12 @@ std::string Run(const std::string& line) {
     if (open) return "photo mode is open";
     if (!IsInGame()) return "not in a race or free roam";
     return pause::PauseGame() ? "" : "the game refuses to pause now";
+  }
+  if (verb == "action") {  // an in-game action (0x7D camera view, 0x7E look back, ...) through the game's own handler
+    const long id = std::strtol(rest.c_str(), nullptr, 0);
+    if (id < 0x7D || id > 0xC2) return "action <0x7D..0xC2>";
+    if (!IsInGame()) return "not in a race or free roam";
+    return pause::PlayerAction(static_cast<uint32_t>(id)) ? "" : "no player 1";
   }
   if (verb == "teleport") {
     float v[4];

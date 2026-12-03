@@ -152,6 +152,15 @@ bool PauseGame() {
   return true;
 }
 
+bool PlayerAction(uint32_t id) {
+  auto p = reinterpret_cast<uint8_t**>(u2::addr::PlayersByNumber)[0];
+  if (!p) return false;
+  using JoyFn = void(__fastcall*)(void*, void*, int, uint32_t, uint32_t);
+  // 0x602BD0 switches on id - 0x7D (0x602BD7, table 0x6035DC / 0x603588); 0x7D (POV change) is 0x602C6E.
+  Fn<JoyFn>(kPauseJoyHandler)(p, nullptr, *reinterpret_cast<int*>(p + 8), id, 0);
+  return true;
+}
+
 bool ReopenPauseMenu() {
   // The handler refuses silently while either pause block is set (0x602C10..0x602C2E): Career+0x7138 (0x5004C0; the
   // photo menu's block is released a little later) and [0x85EF50]+0x1C (0x5012C0). Asked again next frame meanwhile.

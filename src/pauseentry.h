@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 // "Photo Mode" icon in the game's pause menu (pauseentry.cpp).
 
 namespace photomode::pause {
@@ -9,4 +10,6 @@ bool TakeRequest();  // true once after the icon was selected (the game is resum
 bool ReopenPauseMenu();
 // Test commands only (`pause`): the same handler for player 1, as the Esc key does. False while the game would refuse.
 bool PauseGame();
+// Test commands only (`action`): any in-game action id 0x7D..0xC2 for player 1 through the same handler.
+bool PlayerAction(uint32_t id);
 }  // namespace photomode::pause
