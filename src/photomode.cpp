@@ -288,6 +288,7 @@ struct PhotoMode {
   bool uncapped = false;       // frame limiter lowered (SetUncapped)
   float savedFrameLimit = 0;
   int savedMirror = 0;
+  void* savedHiddenCar = nullptr;  // the player camera's car to hide (Camera +0x280), see HiddenCarSlot
   LARGE_INTEGER previewStart{};
   bool captureContinued = false;  // the capture started from the preview's samples
   bool arrowShown = false;        // Composition's travel arrow is drawn (composite::SetArrow): never continue from its mean
@@ -633,6 +634,10 @@ std::string NewPicturePath() {
 }
 
 // ---- camera ---------------------------------------------------------------------------------
+// Camera +0x280 = the car the car pass leaves out for this camera (0x631786 [checked]); written by the camera movers
+// (CubicCameraMover::Update 0x4538CF: the player's car in the bumper / hood views, else 0).
+void*& HiddenCarSlot() { return *reinterpret_cast<void**>(addr::PlayerCamera + 0x280); }
+
 // While photo mode is open the game's chase camera (CubicCameraMover::Update 0x453570) is frozen,
 // like NFSU2 Extra Options' "Freeze Camera" hotkey (HotkeyStuff.h writes `ret` there). That also
 // keeps WidescreenFix's mouse-look (which lives inside that update) from accumulating offsets.
@@ -644,6 +649,7 @@ void ApplyCamera(float dt) {
   CreateLookAtMatrix(&g->camMatrix, p.eye, p.eye + p.fwd, p.up);
   cam->FieldOfView = FocalToGameFov(Focal(), FovCal());
   oSetCameraMatrix(cam, nullptr, &g->camMatrix, dt);
+  HiddenCarSlot() = nullptr;  // every frame: the other movers (0x44405A, 0x45257C, 0x453259, ...) write it too
 }
 
 // ---- state transitions ----------------------------------------------------------------------
@@ -1066,6 +1072,11 @@ void Enter(Scene scene) {
   // Rear-view mirror off: it is drawn after Render3D, outside drawHud (0x5CC0D7), and would be in photos.
   g->savedMirror = Var<int>(addr::MirrorOverride);
   Var<int>(addr::MirrorOverride) = 1;
+  // The bumper / hood views hide the player's car: CubicCameraMover::Update writes the car into the player camera's
+  // +0x280 for view types other than 0, 1 and 5 (0x453896..0x4538CF), and the car pass skips the car held there
+  // (0x631786). The mover is frozen while photo mode is open, so the car would stay hidden from every free camera.
+  g->savedHiddenCar = HiddenCarSlot();
+  HiddenCarSlot() = nullptr;
   g->accum.Reset();
   g->stillTime = 0;
   g->frame = {};
@@ -1268,6 +1279,7 @@ void Exit(const char* why, bool byPlayer = false) {
   Var<int>(addr::RainEnable) = g->saved.rainEnable;
   g->viewProjValid = false;
   Var<int>(addr::MirrorOverride) = g->savedMirror;
+  HiddenCarSlot() = g->savedHiddenCar;  // the mover writes it again at its next update anyway
   // Going back to the pause menu: the world stays frozen until the game's own pause has taken over (Tick).
   freeze::Hold(backToPause);
   if (backToPause) {
