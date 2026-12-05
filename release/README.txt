@@ -15,6 +15,7 @@ t - toggle rival tags (for focus target assistance)
 r - toggle rain drops
 
 to upload custom watermarks: create a "watermarks" folder in the game's scripts/ folder and drop the watermarks there.
+to upload custom magazines: create a "magazines" folder in the game's scripts/ folder and drop the magazines there.
 
 gamepad controls:
 L3 + R3 - open

@@ -15,7 +15,9 @@ Features:
 * Watermarks
 * Rule of thirds grid
 * Different aspect ratios
-* Controller support  
+* Controller support
+* Custom car spawning
+* Magazine covers  
 
 And much more!
 
